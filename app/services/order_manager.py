@@ -1,0 +1,762 @@
+from __future__ import annotations
+
+import csv
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from app.nlp.linker import _build_suggested_question, link_entities_to_order, needs_detailed_address
+from app.nlp.normalizer import normalize_comment, strip_accents, to_nfc
+from app.nlp.pipeline import OrderExtractionPipeline
+from app.nlp.segmenter import segment_and_pos_tag
+from app.schemas import AnalyzeResponse, EntitySpan, OrderAction, OrderItem, PipelineMetadata
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+DEFAULT_DEMO_CSV_PATH = PROJECT_ROOT / "data" / "comments_demo.csv"
+
+OrderStatus = Literal["DRAFT", "CONFIRMED", "CANCELLED"]
+ORDER_RELEVANT_LABELS = {"SP", "MA", "MAU", "SIZE", "SL", "SDT", "DIA_CHI"}
+ITEM_RELEVANT_LABELS = {"SP", "MA", "MAU", "SIZE", "SL"}
+
+
+class OrderNotFoundError(Exception):
+    """Raised when an order_id does not exist."""
+
+
+class OrderStateConflictError(Exception):
+    """Raised when an operation is attempted on a non-DRAFT order."""
+
+
+class OrderValidationError(Exception):
+    """Raised when seller edit payload is invalid."""
+
+
+class OrderHistoryEntry(BaseModel):
+    timestamp: str
+    action: str
+    comment_id: str | None = None
+    detail: str
+
+
+class OrderRecord(BaseModel):
+    order_id: str
+    user_id: str
+    status: OrderStatus = "DRAFT"
+    items: list[OrderItem] = Field(default_factory=list)
+    sdt: str | None = None
+    dia_chi: str | None = None
+    source_comment_ids: list[str] = Field(default_factory=list)
+    history: list[OrderHistoryEntry] = Field(default_factory=list)
+    duplicate_warning: bool = False
+    created_at: str
+    updated_at: str
+
+
+class PendingSession(BaseModel):
+    user_id: str
+    items: list[OrderItem] = Field(default_factory=list)
+    sdt: str | None = None
+    dia_chi: str | None = None
+    thieu: list[str] = Field(default_factory=list)
+    suggested_question: str | None = None
+    source_comment_ids: list[str] = Field(default_factory=list)
+    updated_at: str
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _norm_text(val: str | None) -> str:
+    if not val:
+        return ""
+    return re.sub(r"\s+", " ", strip_accents(to_nfc(val)).lower()).strip()
+
+
+def _products_compatible(sp_existing: str | None, sp_incoming: str | None) -> bool:
+    if not sp_existing or not sp_incoming:
+        return False
+    a = _norm_text(sp_existing)
+    b = _norm_text(sp_incoming)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    toks_a = a.split()
+    toks_b = b.split()
+    return all(t in toks_a for t in toks_b) or all(t in toks_b for t in toks_a)
+
+
+def _merge_product_name(sp_existing: str | None, sp_incoming: str | None) -> str | None:
+    if sp_existing and not sp_incoming:
+        return sp_existing
+    if sp_incoming and not sp_existing:
+        return sp_incoming
+    if not sp_existing and not sp_incoming:
+        return None
+    assert sp_existing is not None and sp_incoming is not None
+    a = _norm_text(sp_existing)
+    b = _norm_text(sp_incoming)
+    # Prefer the more specific product name when one is a hypernym/prefix of the other
+    if a != b and all(t in a.split() for t in b.split()):
+        return sp_existing
+    return sp_incoming
+
+
+def _compute_thieu(items: list[OrderItem], sdt: str | None, dia_chi: str | None) -> list[str]:
+    thieu: list[str] = []
+    if not items:
+        thieu.append("items")
+    else:
+        for idx, it in enumerate(items):
+            if not it.mau:
+                thieu.append(f"items[{idx}].mau")
+            if not it.size:
+                thieu.append(f"items[{idx}].size")
+    if not sdt:
+        thieu.append("sdt")
+    if not dia_chi:
+        thieu.append("dia_chi")
+    elif needs_detailed_address(dia_chi):
+        thieu.append("dia_chi_chi_tiet")
+    return thieu
+
+
+def _merge_dia_chi(existing: str | None, incoming: str | None) -> str | None:
+    if not incoming:
+        return existing
+    if not existing:
+        return incoming
+    if not needs_detailed_address(incoming):
+        return incoming
+    if needs_detailed_address(existing):
+        return incoming
+    # Existing is already detailed; avoid overwriting street info with just district unless absent
+    if _norm_text(incoming) in _norm_text(existing):
+        return existing
+    return f"{existing}, {incoming}"
+
+
+def _item_signature(it: OrderItem) -> tuple[str, str, str, int]:
+    return (
+        _norm_text(it.san_pham),
+        _norm_text(it.mau),
+        _norm_text(it.size),
+        int(it.so_luong),
+    )
+
+
+def _extract_negated_cues(raw_text: str, entities: list[EntitySpan]) -> dict[str, set[str]]:
+    """Extract negated SP/MAU/SIZE tokens appearing inside negation scope in raw_text."""
+    norm = normalize_comment(raw_text)
+    negated: dict[str, set[str]] = {"SP": set(), "MAU": set(), "SIZE": set()}
+    tokens = norm.tokens
+    neg_start: int | None = None
+    neg_end: int | None = None
+
+    for idx, tok in enumerate(tokens):
+        low = tok.text.lower()
+        if neg_start is None:
+            if low in {"không", "đừng", "bỏ", "nhầm", "thôi", "trừ", "từ"}:
+                if low == "bỏ" and idx + 1 < len(tokens) and tokens[idx + 1].text.lower() in {"giỏ", "vào"}:
+                    continue
+                neg_start = tok.raw_start
+        else:
+            if low in {"sang", "qua", "thành", "bằng", "nữa", ","}:
+                neg_end = tok.raw_end
+                break
+
+    if neg_start is None:
+        return negated
+    if neg_end is None:
+        neg_end = len(norm.raw_nfc)
+
+    for ent in entities:
+        if ent.start >= neg_start and ent.end <= neg_end and ent.nhan in negated:
+            negated[ent.nhan].add(_norm_text(ent.text))
+    return negated
+
+
+class OrderManager:
+    def __init__(
+        self,
+        pipeline: OrderExtractionPipeline | None = None,
+        demo_csv_path: str | Path = DEFAULT_DEMO_CSV_PATH,
+    ):
+        self.pipeline = pipeline if pipeline is not None else OrderExtractionPipeline()
+        self.demo_csv_path = Path(demo_csv_path)
+        self.demo_comments: list[dict[str, str]] = self._load_demo_csv(self.demo_csv_path)
+        self.cursor: int = 0
+        self.orders: list[OrderRecord] = []
+        self.orders_by_id: dict[str, OrderRecord] = {}
+        self.pending_sessions: dict[str, PendingSession] = {}
+        self.feed: list[AnalyzeResponse] = []
+        self._order_seq: int = 0
+
+    @staticmethod
+    def _load_demo_csv(csv_path: Path) -> list[dict[str, str]]:
+        if not csv_path.exists():
+            return []
+        with csv_path.open("r", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+
+    def reset(self) -> None:
+        self.cursor = 0
+        self.orders.clear()
+        self.orders_by_id.clear()
+        self.pending_sessions.clear()
+        self.feed.clear()
+        self._order_seq = 0
+
+    def _next_order_id(self) -> str:
+        self._order_seq += 1
+        return f"ORD-{self._order_seq:04d}"
+
+    def _find_latest_order_for_user(self, user_id: str, status: OrderStatus | None = None) -> OrderRecord | None:
+        for order in reversed(self.orders):
+            if order.user_id != user_id:
+                continue
+            if status is None or order.status == status:
+                return order
+        return None
+
+    def _has_duplicate_items(self, user_id: str, items: list[OrderItem], exclude_order_id: str | None = None) -> bool:
+        if not items:
+            return False
+        target_sigs = {_item_signature(it) for it in items}
+        for other in self.orders:
+            if other.user_id != user_id:
+                continue
+            if other.status == "CANCELLED":
+                continue
+            if exclude_order_id is not None and other.order_id == exclude_order_id:
+                continue
+            other_sigs = {_item_signature(it) for it in other.items}
+            if target_sigs & other_sigs:
+                return True
+        return False
+
+    def _refresh_duplicate_flags_for_user(self, user_id: str) -> None:
+        for order in self.orders:
+            if order.user_id != user_id or order.status == "CANCELLED":
+                continue
+            order.duplicate_warning = self._has_duplicate_items(
+                user_id=user_id,
+                items=order.items,
+                exclude_order_id=order.order_id,
+            )
+
+    def _resolve_item(self, it: OrderItem, explicit_ma: str | None = None) -> OrderItem:
+        resolved_ma, resolved_sp = self.pipeline.catalog.resolve_ma(
+            san_pham=it.san_pham,
+            ma=explicit_ma,
+            mau=it.mau,
+            size=it.size,
+        )
+        return OrderItem(
+            san_pham=resolved_sp,
+            ma=resolved_ma,
+            mau=it.mau,
+            size=it.size,
+            so_luong=max(1, int(it.so_luong)),
+        )
+
+    def _create_draft_order(
+        self,
+        user_id: str,
+        items: list[OrderItem],
+        sdt: str | None,
+        dia_chi: str | None,
+        source_comment_ids: list[str],
+        detail: str,
+        comment_id: str,
+    ) -> tuple[OrderRecord, str | None]:
+        now = _utc_now_iso()
+        order_id = self._next_order_id()
+        resolved_items = [self._resolve_item(it, explicit_ma=it.ma) for it in items]
+        is_dup = self._has_duplicate_items(user_id=user_id, items=resolved_items)
+        order = OrderRecord(
+            order_id=order_id,
+            user_id=user_id,
+            status="DRAFT",
+            items=resolved_items,
+            sdt=sdt,
+            dia_chi=dia_chi,
+            source_comment_ids=list(dict.fromkeys(source_comment_ids)),
+            history=[
+                OrderHistoryEntry(
+                    timestamp=now,
+                    action="DRAFT_CREATED",
+                    comment_id=comment_id,
+                    detail=detail,
+                )
+            ],
+            duplicate_warning=is_dup,
+            created_at=now,
+            updated_at=now,
+        )
+        self.orders.append(order)
+        self.orders_by_id[order_id] = order
+        self._refresh_duplicate_flags_for_user(user_id)
+        warning = (
+            f"Cảnh báo trùng đơn: khách {user_id} đã có đơn khác chứa sản phẩm/màu/size/số lượng giống hệt."
+            if order.duplicate_warning
+            else None
+        )
+        return order, warning
+
+    def _merge_items_into_list(
+        self,
+        existing_items: list[OrderItem],
+        incoming_items: list[OrderItem],
+        has_sl_entity: bool,
+    ) -> list[OrderItem]:
+        merged = [it.model_copy(deep=True) for it in existing_items]
+        for inc in incoming_items:
+            match_idx: int | None = None
+            # 1. Try matching by product name / ma against an item (preferring incomplete ones first)
+            if inc.san_pham or inc.ma:
+                candidates = [
+                    i
+                    for i, ex in enumerate(merged)
+                    if (inc.ma and ex.ma == inc.ma) or _products_compatible(ex.san_pham, inc.san_pham)
+                ]
+                if candidates:
+                    # Prefer candidate missing mau or size
+                    incomplete = [i for i in candidates if merged[i].mau is None or merged[i].size is None]
+                    match_idx = incomplete[0] if incomplete else candidates[-1]
+            else:
+                # 2. Attribute-only follow-up (e.g. "màu đen nhé", "size L"): match item missing that attribute
+                for i, ex in enumerate(merged):
+                    if (inc.mau and ex.mau is None) or (inc.size and ex.size is None):
+                        match_idx = i
+                        break
+                if match_idx is None and merged:
+                    match_idx = len(merged) - 1
+
+            if match_idx is not None:
+                ex = merged[match_idx]
+                new_sp = _merge_product_name(ex.san_pham, inc.san_pham)
+                new_mau = inc.mau if inc.mau is not None else ex.mau
+                new_size = inc.size if inc.size is not None else ex.size
+                new_sl = inc.so_luong if has_sl_entity else ex.so_luong
+                explicit_ma = inc.ma if inc.ma else (ex.ma if (inc.mau is None and inc.size is None) else None)
+                merged[match_idx] = self._resolve_item(
+                    OrderItem(
+                        san_pham=new_sp,
+                        ma=explicit_ma,
+                        mau=new_mau,
+                        size=new_size,
+                        so_luong=new_sl,
+                    ),
+                    explicit_ma=explicit_ma,
+                )
+            else:
+                merged.append(self._resolve_item(inc, explicit_ma=inc.ma))
+        return merged
+
+    def _select_target_item_index(
+        self,
+        existing_items: list[OrderItem],
+        rep: OrderItem,
+        negated_cues: dict[str, set[str]],
+    ) -> int | None:
+        if not existing_items:
+            return None
+        # 1. Match by san_pham or ma
+        if rep.ma:
+            for i, ex in enumerate(existing_items):
+                if ex.ma == rep.ma:
+                    return i
+        if rep.san_pham:
+            for i, ex in enumerate(existing_items):
+                if _products_compatible(ex.san_pham, rep.san_pham):
+                    return i
+
+        # 2. Match by negated attribute in raw_text (e.g., "không lấy áo đen nữa")
+        for i, ex in enumerate(existing_items):
+            if _norm_text(ex.mau) in negated_cues["MAU"] and _norm_text(ex.mau):
+                return i
+            if _norm_text(ex.size) in negated_cues["SIZE"] and _norm_text(ex.size):
+                return i
+            for neg_sp in negated_cues["SP"]:
+                if _products_compatible(ex.san_pham, neg_sp):
+                    return i
+
+        # 3. Fallback to last item only when replacement does not introduce an unrelated new product
+        if rep.san_pham is None:
+            return len(existing_items) - 1
+        return None
+
+    def _apply_edit_items(
+        self,
+        existing_items: list[OrderItem],
+        rep_items: list[OrderItem],
+        raw_text: str,
+        entities: list[EntitySpan],
+    ) -> list[OrderItem]:
+        updated = [it.model_copy(deep=True) for it in existing_items]
+        has_sl = any(e.nhan == "SL" for e in entities)
+        has_add_cue = "thêm" in raw_text.lower() or "them" in strip_accents(raw_text).lower()
+        negated_cues = _extract_negated_cues(raw_text, entities)
+
+        if not rep_items:
+            # Pure item removal cue on multi-item order (e.g. "bỏ áo đen đi")
+            if len(updated) > 1 and any(negated_cues.values()):
+                for i, ex in enumerate(updated):
+                    if (
+                        (_norm_text(ex.mau) in negated_cues["MAU"] and ex.mau)
+                        or (_norm_text(ex.size) in negated_cues["SIZE"] and ex.size)
+                        or any(_products_compatible(ex.san_pham, sp) for sp in negated_cues["SP"])
+                    ):
+                        updated.pop(i)
+                        break
+            return updated
+
+        for rep in rep_items:
+            idx = self._select_target_item_index(updated, rep, negated_cues)
+            if idx is None:
+                if has_add_cue or rep.san_pham is not None or not updated:
+                    updated.append(self._resolve_item(rep, explicit_ma=rep.ma))
+                    continue
+                idx = len(updated) - 1
+
+            ex = updated[idx]
+            new_sp = _merge_product_name(ex.san_pham, rep.san_pham)
+            new_mau = rep.mau if rep.mau is not None else ex.mau
+            new_size = rep.size if rep.size is not None else ex.size
+            new_sl = rep.so_luong if has_sl else ex.so_luong
+            explicit_ma = rep.ma if rep.ma else None
+            updated[idx] = self._resolve_item(
+                OrderItem(
+                    san_pham=new_sp,
+                    ma=explicit_ma,
+                    mau=new_mau,
+                    size=new_size,
+                    so_luong=new_sl,
+                ),
+                explicit_ma=explicit_ma,
+            )
+        return updated
+
+    def _extract_order_payload_from_khac(self, raw_text: str, entities: list[EntitySpan]) -> tuple[list[OrderItem], str | None, str | None]:
+        norm = normalize_comment(raw_text)
+        _, pos_tags, _, _ = segment_and_pos_tag(norm.tokens)
+        linked = link_entities_to_order(
+            norm_comment=norm,
+            pos_tags=pos_tags,
+            intent="DAT_HANG",
+            entities=entities,
+            catalog=self.pipeline.catalog,
+            use_pos_linking=self.pipeline.use_pos_linking,
+        )
+        return linked.items, linked.sdt, linked.dia_chi
+
+    def analyze_comment(self, comment_id: str, user_id: str, content: str) -> AnalyzeResponse:
+        res = self.pipeline.process_comment(comment_id=comment_id, user_id=user_id, text=content)
+        pred = res.prediction
+        meta = res.metadata
+        raw_text = meta.raw_text
+        intent = pred.intent
+
+        has_pending = user_id in self.pending_sessions
+        has_order_entities = any(e.nhan in ORDER_RELEVANT_LABELS for e in pred.entities)
+        has_sl_entity = any(e.nhan == "SL" for e in pred.entities)
+
+        order_action: OrderAction = meta.order_action
+        draft_order_id: str | None = None
+        suggested_question: str | None = meta.suggested_question
+        warning: str | None = None
+
+        # 1. DAT_HANG or KHAC follow-up carrying entities while user has active pending session
+        if intent == "DAT_HANG" or (has_pending and intent == "KHAC" and has_order_entities):
+            if intent == "KHAC":
+                inc_items, inc_sdt, inc_dia_chi = self._extract_order_payload_from_khac(raw_text, pred.entities)
+            else:
+                inc_items, inc_sdt, inc_dia_chi = pred.items, pred.sdt, pred.dia_chi
+
+            if has_pending:
+                pending = self.pending_sessions[user_id]
+                merged_items = self._merge_items_into_list(pending.items, inc_items, has_sl_entity=has_sl_entity)
+                merged_sdt = inc_sdt or pending.sdt
+                merged_dc = _merge_dia_chi(pending.dia_chi, inc_dia_chi)
+                merged_sources = list(dict.fromkeys([*pending.source_comment_ids, comment_id]))
+            else:
+                merged_items = [self._resolve_item(it, explicit_ma=it.ma) for it in inc_items]
+                merged_sdt = inc_sdt
+                merged_dc = inc_dia_chi
+                merged_sources = [comment_id]
+
+            thieu = _compute_thieu(merged_items, merged_sdt, merged_dc)
+            if not thieu:
+                self.pending_sessions.pop(user_id, None)
+                order, warning = self._create_draft_order(
+                    user_id=user_id,
+                    items=merged_items,
+                    sdt=merged_sdt,
+                    dia_chi=merged_dc,
+                    source_comment_ids=merged_sources,
+                    detail="Tạo đơn DRAFT tự động từ bình luận đủ thông tin",
+                    comment_id=comment_id,
+                )
+                order_action = "DRAFT_CREATED"
+                draft_order_id = order.order_id
+                suggested_question = None
+            else:
+                question = _build_suggested_question(thieu, merged_items)
+                self.pending_sessions[user_id] = PendingSession(
+                    user_id=user_id,
+                    items=merged_items,
+                    sdt=merged_sdt,
+                    dia_chi=merged_dc,
+                    thieu=thieu,
+                    suggested_question=question,
+                    source_comment_ids=merged_sources,
+                    updated_at=_utc_now_iso(),
+                )
+                order_action = "NEEDS_INFO"
+                draft_order_id = None
+                suggested_question = question
+
+        # 2. SUA_DON -> modify ONLY active pending_session or latest DRAFT order (never CONFIRMED!)
+        elif intent == "SUA_DON":
+            if has_pending:
+                pending = self.pending_sessions[user_id]
+                updated_items = self._apply_edit_items(pending.items, pred.items, raw_text, pred.entities)
+                merged_sdt = pred.sdt or pending.sdt
+                merged_dc = _merge_dia_chi(pending.dia_chi, pred.dia_chi)
+                merged_sources = list(dict.fromkeys([*pending.source_comment_ids, comment_id]))
+                thieu = _compute_thieu(updated_items, merged_sdt, merged_dc)
+                if not thieu:
+                    self.pending_sessions.pop(user_id, None)
+                    order, warning = self._create_draft_order(
+                        user_id=user_id,
+                        items=updated_items,
+                        sdt=merged_sdt,
+                        dia_chi=merged_dc,
+                        source_comment_ids=merged_sources,
+                        detail=f"Hoàn tất sau sửa phiên chờ ({comment_id})",
+                        comment_id=comment_id,
+                    )
+                    order_action = "DRAFT_CREATED"
+                    draft_order_id = order.order_id
+                    suggested_question = None
+                else:
+                    question = _build_suggested_question(thieu, updated_items)
+                    self.pending_sessions[user_id] = PendingSession(
+                        user_id=user_id,
+                        items=updated_items,
+                        sdt=merged_sdt,
+                        dia_chi=merged_dc,
+                        thieu=thieu,
+                        suggested_question=question,
+                        source_comment_ids=merged_sources,
+                        updated_at=_utc_now_iso(),
+                    )
+                    order_action = "NEEDS_INFO"
+                    draft_order_id = None
+                    suggested_question = question
+            else:
+                draft = self._find_latest_order_for_user(user_id, status="DRAFT")
+                if draft is not None:
+                    draft.items = self._apply_edit_items(draft.items, pred.items, raw_text, pred.entities)
+                    if pred.sdt:
+                        draft.sdt = pred.sdt
+                    if pred.dia_chi:
+                        draft.dia_chi = _merge_dia_chi(draft.dia_chi, pred.dia_chi)
+                    if comment_id not in draft.source_comment_ids:
+                        draft.source_comment_ids.append(comment_id)
+                    draft.updated_at = _utc_now_iso()
+                    draft.history.append(
+                        OrderHistoryEntry(
+                            timestamp=draft.updated_at,
+                            action="SUA_DON",
+                            comment_id=comment_id,
+                            detail=f"Cập nhật đơn DRAFT theo bình luận: {raw_text}",
+                        )
+                    )
+                    self._refresh_duplicate_flags_for_user(user_id)
+                    order_action = "DRAFT_UPDATED"
+                    draft_order_id = draft.order_id
+                    suggested_question = None
+                    if draft.duplicate_warning:
+                        warning = f"Cảnh báo trùng đơn: {draft.order_id} trùng sản phẩm với đơn khác của {user_id}."
+                else:
+                    confirmed = self._find_latest_order_for_user(user_id, status="CONFIRMED")
+                    order_action = "NO_DRAFT_TO_MODIFY"
+                    draft_order_id = None
+                    suggested_question = None
+                    if confirmed is not None:
+                        warning = (
+                            f"Khách {user_id} chỉ có đơn {confirmed.order_id} đã CONFIRMED — "
+                            "hệ thống không tự động sửa đơn đã xác nhận."
+                        )
+                    else:
+                        warning = f"Không tìm thấy đơn DRAFT hoặc phiên chờ cho khách {user_id} để sửa."
+
+        # 3. HUY_DON -> cancel ONLY active pending_session or latest DRAFT order (never CONFIRMED!)
+        elif intent == "HUY_DON":
+            if has_pending:
+                self.pending_sessions.pop(user_id, None)
+                order_action = "ORDER_CANCELLED"
+                draft_order_id = None
+                suggested_question = None
+            else:
+                draft = self._find_latest_order_for_user(user_id, status="DRAFT")
+                if draft is not None:
+                    draft.status = "CANCELLED"
+                    if comment_id not in draft.source_comment_ids:
+                        draft.source_comment_ids.append(comment_id)
+                    draft.updated_at = _utc_now_iso()
+                    draft.history.append(
+                        OrderHistoryEntry(
+                            timestamp=draft.updated_at,
+                            action="HUY_DON",
+                            comment_id=comment_id,
+                            detail=f"Khách yêu cầu hủy đơn DRAFT: {raw_text}",
+                        )
+                    )
+                    self._refresh_duplicate_flags_for_user(user_id)
+                    order_action = "ORDER_CANCELLED"
+                    draft_order_id = draft.order_id
+                    suggested_question = None
+                else:
+                    confirmed = self._find_latest_order_for_user(user_id, status="CONFIRMED")
+                    order_action = "NO_DRAFT_TO_CANCEL"
+                    draft_order_id = None
+                    suggested_question = None
+                    if confirmed is not None:
+                        warning = (
+                            f"Khách {user_id} chỉ có đơn {confirmed.order_id} đã CONFIRMED — "
+                            "hệ thống không tự động hủy đơn đã xác nhận."
+                        )
+                    else:
+                        warning = f"Không tìm thấy đơn DRAFT hoặc phiên chờ cho khách {user_id} để hủy."
+
+        # 4. HOI_THONG_TIN / standalone KHAC -> NO_ORDER
+        else:
+            order_action = "NO_ORDER"
+            draft_order_id = None
+            suggested_question = None
+
+        updated_response = AnalyzeResponse(
+            prediction=pred,
+            metadata=PipelineMetadata(
+                raw_text=meta.raw_text,
+                normalized_text=meta.normalized_text,
+                intent_confidence=meta.intent_confidence,
+                suggested_question=suggested_question,
+                order_action=order_action,
+                draft_order_id=draft_order_id,
+                warning=warning,
+            ),
+        )
+        self.feed.append(updated_response)
+        return updated_response
+
+    def step_next(self) -> AnalyzeResponse | None:
+        if self.cursor >= len(self.demo_comments):
+            return None
+        row = self.demo_comments[self.cursor]
+        self.cursor += 1
+        return self.analyze_comment(
+            comment_id=row["comment_id"],
+            user_id=row["user_id"],
+            content=row["content"],
+        )
+
+    def run_remaining(self) -> list[AnalyzeResponse]:
+        results: list[AnalyzeResponse] = []
+        while self.cursor < len(self.demo_comments):
+            res = self.step_next()
+            if res is not None:
+                results.append(res)
+        return results
+
+    def _require_draft_order(self, order_id: str) -> OrderRecord:
+        order = self.orders_by_id.get(order_id)
+        if order is None:
+            raise OrderNotFoundError(f"Order '{order_id}' not found")
+        if order.status != "DRAFT":
+            raise OrderStateConflictError(
+                f"Order '{order_id}' has status '{order.status}' and cannot be modified; only DRAFT orders can be modified."
+            )
+        return order
+
+    def edit_order(
+        self,
+        order_id: str,
+        items: list[OrderItem] | None = None,
+        sdt: str | None = None,
+        dia_chi: str | None = None,
+    ) -> OrderRecord:
+        order = self._require_draft_order(order_id)
+
+        if items is not None:
+            if len(items) == 0:
+                raise OrderValidationError("items must contain at least 1 item")
+            resolved_items: list[OrderItem] = []
+            for it in items:
+                if it.so_luong <= 0:
+                    raise OrderValidationError("so_luong must be >= 1")
+                resolved_items.append(self._resolve_item(it, explicit_ma=it.ma))
+            order.items = resolved_items
+
+        if sdt is not None:
+            cleaned_sdt = sdt.strip()
+            if not cleaned_sdt:
+                raise OrderValidationError("sdt cannot be empty")
+            order.sdt = cleaned_sdt
+
+        if dia_chi is not None:
+            cleaned_dc = to_nfc(dia_chi).strip()
+            if not cleaned_dc:
+                raise OrderValidationError("dia_chi cannot be empty")
+            order.dia_chi = cleaned_dc
+
+        now = _utc_now_iso()
+        order.updated_at = now
+        order.history.append(
+            OrderHistoryEntry(
+                timestamp=now,
+                action="SELLER_EDIT",
+                comment_id=None,
+                detail="Người bán chỉnh sửa thông tin đơn DRAFT",
+            )
+        )
+        self._refresh_duplicate_flags_for_user(order.user_id)
+        return order
+
+    def confirm_order(self, order_id: str) -> OrderRecord:
+        order = self._require_draft_order(order_id)
+        now = _utc_now_iso()
+        order.status = "CONFIRMED"
+        order.updated_at = now
+        order.history.append(
+            OrderHistoryEntry(
+                timestamp=now,
+                action="SELLER_CONFIRM",
+                comment_id=None,
+                detail="Người bán xác nhận chốt đơn (DRAFT -> CONFIRMED)",
+            )
+        )
+        return order
+
+    def cancel_order(self, order_id: str) -> OrderRecord:
+        order = self._require_draft_order(order_id)
+        now = _utc_now_iso()
+        order.status = "CANCELLED"
+        order.updated_at = now
+        order.history.append(
+            OrderHistoryEntry(
+                timestamp=now,
+                action="SELLER_CANCEL",
+                comment_id=None,
+                detail="Người bán hủy đơn DRAFT (DRAFT -> CANCELLED)",
+            )
+        )
+        self._refresh_duplicate_flags_for_user(order.user_id)
+        return order
