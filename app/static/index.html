@@ -255,17 +255,19 @@
         <button id="btnCloseModal" type="button" class="btn-icon" aria-label="Đóng">&times;</button>
       </div>
       <form id="editOrderForm" class="modal-body">
+        <input type="hidden" id="editMode" value="order" />
         <input type="hidden" id="editOrderId" />
+        <input type="hidden" id="editPendingUserId" />
         <div id="editModalError" class="alert alert-warning hidden"></div>
 
         <div class="form-row">
           <div class="field">
-            <label for="editSdt">Số điện thoại (SDT)</label>
-            <input id="editSdt" type="text" required placeholder="09xxxxxxxx" />
+            <label for="editSdt">Số điện thoại (10–11 số, bắt đầu bằng 0)</label>
+            <input id="editSdt" type="text" placeholder="09xxxxxxxx" />
           </div>
           <div class="field">
             <label for="editDiaChi">Địa chỉ giao hàng</label>
-            <input id="editDiaChi" type="text" required placeholder="Số nhà, đường, quận/huyện..." />
+            <input id="editDiaChi" type="text" placeholder="Số nhà, đường, quận/huyện..." />
           </div>
         </div>
 
@@ -277,7 +279,7 @@
 
         <div class="modal-footer">
           <button id="btnCancelModal" type="button" class="btn btn-ghost">Hủy bỏ</button>
-          <button type="submit" class="btn btn-primary">Lưu thay đổi (Save Draft)</button>
+          <button id="btnSaveModal" type="submit" class="btn btn-primary">Lưu thay đổi (Save Draft)</button>
         </div>
       </form>
     </div>

@@ -138,3 +138,67 @@ class CatalogMatcher:
         if len(candidates) == 1:
             return candidates[0].ma, san_pham
         return None, san_pham
+
+    def diagnose_item(
+        self,
+        san_pham: str | None,
+        ma: str | None,
+        mau: str | None,
+        size: str | None,
+    ) -> tuple[str, str | None]:
+        """Return (status, human_warning) explaining SKU match, ambiguity, or missing catalog variant."""
+        if ma:
+            cat = self.lookup_ma(ma)
+            if cat is None:
+                return "unknown_sku", f"Mã SKU '{ma}' không tồn tại trong danh mục."
+            if mau and _norm_key(mau) != cat.mau_norm:
+                return (
+                    "variant_unavailable",
+                    f"Mã {cat.ma} ({cat.ten}) là màu '{cat.mau}', không phải '{mau}'.",
+                )
+            if size and _norm_key(size) != cat.size_norm:
+                return (
+                    "variant_unavailable",
+                    f"Mã {cat.ma} ({cat.ten}) là size '{cat.size}', không phải '{size}'.",
+                )
+            return "matched", None
+
+        if not san_pham:
+            return "unknown_product", "Chưa xác định tên sản phẩm trong danh mục."
+
+        candidates = self.match_product_candidates(san_pham)
+        if not candidates:
+            return "unknown_product", f"Sản phẩm '{san_pham}' chưa có trong danh mục SKU."
+
+        if mau:
+            mau_k = _norm_key(mau)
+            color_hits = [it for it in candidates if it.mau_norm == mau_k]
+            if not color_hits:
+                avail_colors = ", ".join(dict.fromkeys(it.mau for it in candidates))
+                return (
+                    "variant_unavailable",
+                    f"'{san_pham}' không có màu '{mau}' trong danh mục (hiện có: {avail_colors}).",
+                )
+            candidates = color_hits
+
+        if size:
+            size_k = _norm_key(size)
+            size_hits = [it for it in candidates if it.size_norm == size_k]
+            if not size_hits:
+                avail_sizes = ", ".join(dict.fromkeys(it.size for it in candidates))
+                color_desc = f" màu '{mau}'" if mau else ""
+                return (
+                    "variant_unavailable",
+                    f"'{san_pham}'{color_desc} không có size '{size}' trong danh mục (hiện có: {avail_sizes}).",
+                )
+            candidates = size_hits
+
+        if len(candidates) == 1:
+            return "matched", None
+
+        sku_list = ", ".join(it.ma for it in candidates[:4])
+        suffix = "..." if len(candidates) > 4 else ""
+        return (
+            "ambiguous_sku",
+            f"'{san_pham}' khớp {len(candidates)} SKU ({sku_list}{suffix}) — cần người bán chọn mã chính xác.",
+        )

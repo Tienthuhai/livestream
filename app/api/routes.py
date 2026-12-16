@@ -43,6 +43,13 @@ class OrderPatchRequest(BaseModel):
     dia_chi: str | None = None
 
 
+class PendingPatchRequest(BaseModel):
+    items: list[OrderPatchItemInput] | None = None
+    sdt: str | None = None
+    dia_chi: str | None = None
+    promote_if_complete: bool = True
+
+
 def _get_manager(request: Request) -> OrderManager:
     return request.app.state.order_manager
 
@@ -55,7 +62,7 @@ def health() -> dict[str, str]:
 @router.get("/catalog")
 def get_catalog(request: Request) -> dict:
     mgr = _get_manager(request)
-    items = mgr.pipeline.catalog.list_items()
+    items = mgr.list_catalog_items()
     return {"items": items, "total": len(items)}
 
 
@@ -228,6 +235,55 @@ def cancel_order(order_id: str, request: Request) -> OrderRecord:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except OrderStateConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.patch("/pending/{user_id}")
+def patch_pending_session(user_id: str, payload: PendingPatchRequest, request: Request) -> dict:
+    mgr = _get_manager(request)
+    converted_items: list[OrderItem] | None = None
+    if payload.items is not None:
+        if len(payload.items) == 0:
+            converted_items = []
+        else:
+            for item in payload.items:
+                if item.so_luong <= 0:
+                    raise HTTPException(status_code=422, detail="so_luong must be >= 1")
+            converted_items = [
+                OrderItem(
+                    san_pham=it.san_pham,
+                    ma=it.ma,
+                    mau=it.mau,
+                    size=it.size,
+                    so_luong=it.so_luong,
+                )
+                for it in payload.items
+            ]
+    try:
+        action, pending, order = mgr.edit_pending_session(
+            user_id=user_id.strip(),
+            items=converted_items,
+            sdt=payload.sdt,
+            dia_chi=payload.dia_chi,
+            promote_if_complete=payload.promote_if_complete,
+        )
+        return {
+            "status": action,
+            "pending_session": pending.model_dump() if pending else None,
+            "order": order.model_dump() if order else None,
+        }
+    except OrderNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except OrderValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/pending/{user_id}/cancel")
+def cancel_pending(user_id: str, request: Request) -> dict:
+    mgr = _get_manager(request)
+    try:
+        return mgr.cancel_pending_session(user_id.strip())
+    except OrderNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/evaluation")

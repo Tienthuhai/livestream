@@ -349,3 +349,97 @@ def test_user_name_and_comment_history_endpoint(client: TestClient) -> None:
     assert hist_custom["orders"][0]["user_name"] == "Phạm Thu Trang"
     assert len(hist_custom["orders"][0]["source_comments"]) == 1
 
+
+def test_stock_catalog_warnings_contact_reuse_multi_draft_and_pending_edit(client: TestClient) -> None:
+    # 1. Catalog variant warning ("màu cam" not in catalog) + backend pricing on AT01
+    r_cam = client.post(
+        "/api/analyze",
+        json={"user_id": "u_cat", "content": "lấy 1 áo thun màu cam size M, ship 12 Lê Lợi Q1 0900111222"},
+    ).json()
+    oid_cam = r_cam["metadata"]["draft_order_id"]
+    ord_cam = next(o for o in client.get("/api/orders").json()["orders"] if o["order_id"] == oid_cam)
+    assert any("màu" in w.lower() for w in ord_cam["catalog_warnings"])
+    assert ord_cam["price_complete"] is False
+
+    # 2. Stock validation & deduction on confirm (AT01 starts at 45)
+    r_stock = client.post(
+        "/api/analyze",
+        json={"user_id": "u_stk", "content": "lấy 50 mã AT01 đen size M, 15 Lê Lợi Q1 0900111333"},
+    ).json()
+    oid_stk = r_stock["metadata"]["draft_order_id"]
+    ord_stk = next(o for o in client.get("/api/orders").json()["orders"] if o["order_id"] == oid_stk)
+    assert len(ord_stk["stock_warnings"]) == 1
+    assert ord_stk["estimated_total"] == 50 * 149000
+    # Exceeding stock blocks confirm with 409
+    assert client.post(f"/api/orders/{oid_stk}/confirm").status_code == 409
+
+    # Phone validation on PATCH rejects invalid phone (422)
+    assert client.patch(f"/api/orders/{oid_stk}", json={"sdt": "12345"}).status_code == 422
+
+    # Fix qty to 2, confirm succeeds and deducts AT01 stock 45 -> 43
+    assert (
+        client.patch(
+            f"/api/orders/{oid_stk}",
+            json={"items": [{"san_pham": "áo thun cổ tròn", "ma": "AT01", "mau": "đen", "size": "M", "so_luong": 2}]},
+        ).status_code
+        == 200
+    )
+    assert client.post(f"/api/orders/{oid_stk}/confirm").status_code == 200
+    at01 = next(it for it in client.get("/api/catalog").json()["items"] if it["ma"] == "AT01")
+    assert at01["ton_kho"] == 43
+
+    # 3. Additive merge + contact reuse + targeted HUY_DON across multiple DRAFT orders
+    o1 = client.post(
+        "/api/analyze",
+        json={"user_id": "u_multi2", "content": "lấy 1 mã AT01 đen M, 20 Nguyễn Huệ Q1 0911222444"},
+    ).json()["metadata"]["draft_order_id"]
+    # Additive comment without repeating SĐT/địa chỉ merges into o1
+    r_add = client.post(
+        "/api/analyze",
+        json={"user_id": "u_multi2", "content": "lấy thêm 1 quần jean xanh nhạt size L"},
+    ).json()
+    assert r_add["metadata"]["order_action"] == "DRAFT_UPDATED"
+    assert r_add["metadata"]["draft_order_id"] == o1
+
+    # Second separate order reuses saved SĐT/địa chỉ automatically
+    r_o2 = client.post(
+        "/api/analyze",
+        json={"user_id": "u_multi2", "content": "đặt 1 đầm suông be size M"},
+    ).json()
+    o2 = r_o2["metadata"]["draft_order_id"]
+    assert o2 and o2 != o1
+    o2_rec = next(o for o in client.get("/api/orders").json()["orders"] if o["order_id"] == o2)
+    assert o2_rec["auto_filled_contact"] is True
+    assert o2_rec["sdt"] == "0911222444"
+
+    # Targeted cancel for "đầm suông" cancels o2 instead of o1, or vice versa for "áo thun"
+    r_cancel_o1 = client.post(
+        "/api/analyze",
+        json={"user_id": "u_multi2", "content": "hủy đơn áo thun giúp em nha"},
+    ).json()
+    assert r_cancel_o1["metadata"]["draft_order_id"] == o1
+    orders_m2 = {o["order_id"]: o["status"] for o in client.get("/api/orders").json()["orders"] if o["user_id"] == "u_multi2"}
+    assert orders_m2[o1] == "CANCELLED"
+    assert orders_m2[o2] == "DRAFT"
+
+    # 4. Seller edits & promotes NEEDS_INFO pending session directly to DRAFT
+    r_p = client.post(
+        "/api/analyze",
+        json={"user_id": "u_pend", "content": "cho e 1 váy hoa nhí đỏ"},
+    ).json()
+    assert r_p["metadata"]["order_action"] == "NEEDS_INFO"
+    prom = client.patch(
+        "/api/pending/u_pend",
+        json={
+            "items": [{"san_pham": "váy hoa nhí", "mau": "đỏ", "size": "S", "so_luong": 1}],
+            "sdt": "0988111999",
+            "dia_chi": "18 Lê Văn Sỹ, Quận 3",
+            "promote_if_complete": True,
+        },
+    )
+    assert prom.status_code == 200
+    assert prom.json()["status"] == "PROMOTED"
+    assert prom.json()["order"]["status"] == "DRAFT"
+    assert prom.json()["order"]["items"][0]["ma"] == "VD01"
+
+

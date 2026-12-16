@@ -341,6 +341,11 @@
             .map((it) => `${it.so_luong}x ${it.san_pham || "?"} (${it.mau || "?"}, ${it.size || "?"})${it.ma ? ` [${it.ma}]` : ""}`)
             .join(" | ") || "Chưa có sản phẩm";
 
+        const warnHtml = [
+          ...(sess.stock_warnings || []).map((w) => `<div class="alert alert-warning">${escapeHtml(w)}</div>`),
+          ...(sess.catalog_warnings || []).map((w) => `<div class="alert alert-catalog">${escapeHtml(w)}</div>`),
+        ].join("");
+
         return `
           <div class="pending-item">
             <div class="feed-item-top">
@@ -359,6 +364,7 @@
               ${sess.dia_chi ? `<span class="extracted-pill">ĐC: <strong>${escapeHtml(sess.dia_chi)}</strong></span>` : ""}
             </div>
             <div class="hint-text">Còn thiếu: <strong>${escapeHtml((sess.thieu || []).join(", "))}</strong></div>
+            ${warnHtml}
             ${
               sess.suggested_question
                 ? `<div class="followup-box">
@@ -367,6 +373,13 @@
                   </div>`
                 : ""
             }
+            <div class="pending-actions">
+              <span class="hint-text">Người bán có thể bổ sung tay ngay:</span>
+              <div class="btn-group">
+                <button type="button" class="btn btn-outline btn-sm cancel-pending-btn" data-user-id="${escapeHtml(sess.user_id)}">Bỏ qua</button>
+                <button type="button" class="btn btn-primary btn-sm edit-pending-btn" data-user-id="${escapeHtml(sess.user_id)}">Bổ sung &amp; Lên đơn</button>
+              </div>
+            </div>
           </div>
         `;
       })
@@ -403,22 +416,50 @@
     container.innerHTML = ordered
       .map((order) => {
         if (order.user_name) state.userNames[order.user_id] = order.user_name;
-        let estTotal = 0;
-        let hasPrice = false;
+        const backendPrices = Array.isArray(order.item_prices) ? order.item_prices : [];
+        const backendStock = Array.isArray(order.item_stock) ? order.item_stock : [];
+        let estTotal = typeof order.estimated_total === "number" ? order.estimated_total : 0;
+        let hasPrice = typeof order.estimated_total === "number";
+
         const rowsHtml = (order.items || [])
-          .map((it) => {
+          .map((it, idx) => {
             const cat = it.ma ? state.catalogByMa[it.ma] : null;
             let priceCell = "—";
-            if (cat && typeof cat.gia === "number") {
-              hasPrice = true;
-              const lineTotal = cat.gia * it.so_luong;
-              estTotal += lineTotal;
-              priceCell = formatVnd(lineTotal);
+            const linePrice =
+              typeof backendPrices[idx] === "number"
+                ? backendPrices[idx]
+                : cat && typeof cat.gia === "number"
+                ? cat.gia * it.so_luong
+                : null;
+            if (typeof linePrice === "number") {
+              if (typeof order.estimated_total !== "number") {
+                hasPrice = true;
+                estTotal += linePrice;
+              }
+              priceCell = formatVnd(linePrice);
             }
+
+            const availStock =
+              typeof backendStock[idx] === "number"
+                ? backendStock[idx]
+                : cat && typeof cat.ton_kho === "number"
+                ? cat.ton_kho
+                : null;
+            let stockCell = "";
+            if (availStock !== null && order.status === "DRAFT") {
+              if (it.so_luong > availStock) {
+                stockCell = ` <span class="stock-pill is-short">Thiếu (còn ${availStock})</span>`;
+              } else if (availStock <= 5) {
+                stockCell = ` <span class="stock-pill is-low">Còn ${availStock}</span>`;
+              } else {
+                stockCell = ` <span class="stock-pill">Còn ${availStock}</span>`;
+              }
+            }
+
             return `
               <tr>
                 <td>${escapeHtml(it.san_pham || "—")}</td>
-                <td>${it.ma ? `<span class="sku-pill">${escapeHtml(it.ma)}</span>` : '<span class="conf-text">Chưa định danh</span>'}</td>
+                <td>${it.ma ? `<span class="sku-pill">${escapeHtml(it.ma)}</span>${stockCell}` : '<span class="conf-text">Chưa định danh</span>'}</td>
                 <td>${escapeHtml(it.mau || "—")}</td>
                 <td>${escapeHtml(it.size || "—")}</td>
                 <td><strong>${it.so_luong}</strong></td>
@@ -432,6 +473,22 @@
           order.duplicate_warning && order.status !== "CANCELLED"
             ? `<span class="badge badge-duplicate">TRÙNG ĐƠN</span>`
             : "";
+
+        const autoFillBadge = order.auto_filled_contact
+          ? `<span class="badge badge-autofill" title="SĐT hoặc địa chỉ được lấy tự động từ đơn trước của khách này">SĐT/ĐC từ đơn trước</span>`
+          : "";
+
+        const alertsHtml =
+          order.status === "DRAFT"
+            ? [
+                ...(order.stock_warnings || []).map((w) => `<div class="alert alert-warning">${escapeHtml(w)}</div>`),
+                ...(order.catalog_warnings || []).map((w) => `<div class="alert alert-catalog">${escapeHtml(w)}</div>`),
+              ].join("")
+            : "";
+
+        const totalNote = hasPrice
+          ? `Tạm tính: <strong>${formatVnd(estTotal)}</strong>${order.price_complete === false ? ' <span class="conf-text">(thiếu SKU)</span>' : ""}`
+          : "";
 
         const historyHtml = (order.history || [])
           .map((h) => `<li><strong>${escapeHtml(h.action)}</strong>${h.comment_id ? ` (${escapeHtml(h.comment_id)})` : ""}: ${escapeHtml(h.detail)}</li>`)
@@ -460,11 +517,13 @@
                 <span class="order-id">${escapeHtml(order.order_id)}</span>
                 <span class="badge status-${escapeHtml(order.status)}">${escapeHtml(order.status)}</span>
                 ${dupBadge}
+                ${autoFillBadge}
               </div>
-              <span class="conf-text">${hasPrice ? `Tạm tính: <strong>${formatVnd(estTotal)}</strong>` : ""}</span>
+              <span class="conf-text">${totalNote}</span>
             </div>
 
             ${renderSourceCommentsBox(order.source_comments, order.user_id, order.source_comment_ids)}
+            ${alertsHtml}
 
             <table class="order-items-table">
               <thead>
@@ -782,44 +841,78 @@
     });
 
     tbody.innerHTML = rows
-      .map(
-        (it) => `
+      .map((it) => {
+        const stockBadge =
+          it.ton_kho <= 0
+            ? `<span class="stock-pill is-short">Hết hàng (0)</span>`
+            : it.ton_kho <= 5
+            ? `<span class="stock-pill is-low">${it.ton_kho}</span>`
+            : `<span class="stock-pill">${it.ton_kho}</span>`;
+        return `
         <tr>
           <td><span class="sku-pill">${escapeHtml(it.ma)}</span></td>
           <td><strong>${escapeHtml(it.ten)}</strong></td>
           <td>${escapeHtml(it.mau)}</td>
           <td>${escapeHtml(it.size)}</td>
           <td>${formatVnd(it.gia)}</td>
-          <td>${it.ton_kho}</td>
-        </tr>`
-      )
+          <td>${stockBadge}</td>
+        </tr>`;
+      })
       .join("");
   }
 
   // Modal helpers
   function createEditItemRow(item = {}) {
-    const row = document.createElement("div");
-    row.className = "edit-item-row";
-    row.innerHTML = `
-      <input type="text" class="item-sp" placeholder="Tên sản phẩm" value="${escapeHtml(item.san_pham || "")}" />
-      <input type="text" class="item-ma" placeholder="Mã SKU" value="${escapeHtml(item.ma || "")}" />
-      <input type="text" class="item-mau" placeholder="Màu" value="${escapeHtml(item.mau || "")}" />
-      <input type="text" class="item-size" placeholder="Size" value="${escapeHtml(item.size || "")}" />
-      <input type="number" class="item-sl" min="1" value="${item.so_luong || 1}" />
-      <button type="button" class="btn btn-danger-outline btn-sm remove-row-btn" title="Xóa dòng">&times;</button>
+    const block = document.createElement("div");
+    block.className = "edit-item-block";
+
+    const skuOptions = [
+      `<option value="">— Chọn nhanh từ danh mục SKU (tự điền tên/màu/size) —</option>`,
+      ...state.catalog.map((c) => {
+        const sel = item.ma && item.ma.toUpperCase() === c.ma ? "selected" : "";
+        return `<option value="${escapeHtml(c.ma)}" ${sel}>${escapeHtml(c.ma)} · ${escapeHtml(c.ten)} · ${escapeHtml(c.mau)} · ${escapeHtml(c.size)} (${formatVnd(c.gia)} | còn ${c.ton_kho})</option>`;
+      }),
+    ].join("");
+
+    block.innerHTML = `
+      <select class="item-sku-picker" title="Chọn nhanh SKU từ danh mục">${skuOptions}</select>
+      <div class="edit-item-row">
+        <input type="text" class="item-sp" placeholder="Tên sản phẩm" value="${escapeHtml(item.san_pham || "")}" />
+        <input type="text" class="item-ma" placeholder="Mã SKU" value="${escapeHtml(item.ma || "")}" />
+        <input type="text" class="item-mau" placeholder="Màu" value="${escapeHtml(item.mau || "")}" />
+        <input type="text" class="item-size" placeholder="Size" value="${escapeHtml(item.size || "")}" />
+        <input type="number" class="item-sl" min="1" value="${item.so_luong || 1}" />
+        <button type="button" class="btn btn-danger-outline btn-sm remove-row-btn" title="Xóa dòng">&times;</button>
+      </div>
     `;
-    row.querySelector(".remove-row-btn").addEventListener("click", () => {
-      row.remove();
+
+    block.querySelector(".item-sku-picker").addEventListener("change", (e) => {
+      const ma = e.target.value;
+      const cat = state.catalogByMa[ma];
+      if (!cat) return;
+      block.querySelector(".item-sp").value = cat.ten;
+      block.querySelector(".item-ma").value = cat.ma;
+      block.querySelector(".item-mau").value = cat.mau;
+      block.querySelector(".item-size").value = cat.size;
     });
-    return row;
+
+    block.querySelector(".remove-row-btn").addEventListener("click", () => {
+      block.remove();
+    });
+    return block;
   }
 
   function openEditModal(orderId) {
     const order = state.orders.find((o) => o.order_id === orderId);
     if (!order) return;
     const uname = resolveUserName(order.user_id, order.user_name);
+    $("#editMode").value = "order";
     $("#editOrderId").value = order.order_id;
+    $("#editPendingUserId").value = "";
     $("#editModalTitle").textContent = `Chỉnh sửa đơn ${order.order_id} — ${uname} (${order.user_id})`;
+    $("#btnSaveModal").textContent = "Lưu thay đổi (Save Draft)";
+    $("#editSdt").required = true;
+    $("#editDiaChi").required = true;
     $("#editSdt").value = order.sdt || "";
     $("#editDiaChi").value = order.dia_chi || "";
     $("#editModalError").classList.add("hidden");
@@ -831,11 +924,47 @@
     $("#editModalBackdrop").classList.remove("hidden");
   }
 
+  function openPendingEditModal(userId) {
+    const sess = state.pendingSessions.find((s) => s.user_id === userId);
+    if (!sess) return;
+    const uname = resolveUserName(sess.user_id, sess.user_name);
+    $("#editMode").value = "pending";
+    $("#editOrderId").value = "";
+    $("#editPendingUserId").value = sess.user_id;
+    $("#editModalTitle").textContent = `Bổ sung thông tin — ${uname} (${sess.user_id})`;
+    $("#btnSaveModal").textContent = "Lưu & Lên đơn DRAFT (nếu đủ)";
+    $("#editSdt").required = false;
+    $("#editDiaChi").required = false;
+    $("#editSdt").value = sess.sdt || "";
+    $("#editDiaChi").value = sess.dia_chi || "";
+    $("#editModalError").classList.add("hidden");
+
+    const container = $("#editItemsContainer");
+    container.innerHTML = "";
+    if ((sess.items || []).length > 0) {
+      sess.items.forEach((it) => container.appendChild(createEditItemRow(it)));
+    } else {
+      container.appendChild(createEditItemRow({ so_luong: 1 }));
+    }
+
+    $("#editModalBackdrop").classList.remove("hidden");
+  }
+
   function closeEditModal() {
     $("#editModalBackdrop").classList.add("hidden");
   }
 
   // Refresh state from backend
+  async function refreshCatalog() {
+    const catResp = await apiFetch("/api/catalog");
+    state.catalog = catResp.items || [];
+    state.catalogByMa = {};
+    for (const it of state.catalog) {
+      state.catalogByMa[it.ma] = it;
+    }
+    renderCatalog($("#catalogSearch") ? $("#catalogSearch").value : "");
+  }
+
   async function refreshOrdersAndFeed() {
     const [ordersResp, feedResp] = await Promise.all([apiFetch("/api/orders"), apiFetch("/api/feed")]);
     state.orders = ordersResp.orders || [];
@@ -996,8 +1125,9 @@
     closeUserHistoryDrawer();
     try {
       await apiFetch("/api/stream/reset", { method: "POST" });
+      await refreshCatalog();
       await refreshOrdersAndFeed();
-      showToast("Đã reset toàn bộ livestream & đơn hàng.", "info");
+      showToast("Đã reset toàn bộ livestream, tồn kho & đơn hàng.", "info");
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -1063,13 +1193,33 @@
       return;
     }
 
+    const editPendBtn = e.target.closest(".edit-pending-btn");
+    if (editPendBtn) {
+      openPendingEditModal(editPendBtn.dataset.userId);
+      return;
+    }
+
+    const cancelPendBtn = e.target.closest(".cancel-pending-btn");
+    if (cancelPendBtn) {
+      const uid = cancelPendBtn.dataset.userId;
+      try {
+        await apiFetch(`/api/pending/${encodeURIComponent(uid)}/cancel`, { method: "POST" });
+        await refreshOrdersAndFeed();
+        showToast(`Đã bỏ qua phiên chờ của ${uid}.`, "info");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+      return;
+    }
+
     const confirmBtn = e.target.closest(".confirm-order-btn");
     if (confirmBtn) {
       const orderId = confirmBtn.dataset.orderId;
       try {
         await apiFetch(`/api/orders/${encodeURIComponent(orderId)}/confirm`, { method: "POST" });
+        await refreshCatalog();
         await refreshOrdersAndFeed();
-        showToast(`Đã xác nhận chốt đơn ${orderId} (CONFIRMED).`, "success");
+        showToast(`Đã xác nhận chốt đơn ${orderId} và cập nhật tồn kho.`, "success");
       } catch (err) {
         showToast(err.message, "error");
       }
@@ -1114,7 +1264,9 @@
 
   $("#editOrderForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const mode = $("#editMode").value || "order";
     const orderId = $("#editOrderId").value;
+    const pendingUserId = $("#editPendingUserId").value;
     const sdt = $("#editSdt").value.trim();
     const dia_chi = $("#editDiaChi").value.trim();
     const rows = $$("#editItemsContainer .edit-item-row");
@@ -1127,13 +1279,27 @@
     }));
 
     try {
-      await apiFetch(`/api/orders/${encodeURIComponent(orderId)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ items, sdt, dia_chi }),
-      });
-      closeEditModal();
-      await refreshOrdersAndFeed();
-      showToast(`Đã cập nhật đơn ${orderId}.`, "success");
+      if (mode === "pending") {
+        const res = await apiFetch(`/api/pending/${encodeURIComponent(pendingUserId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ items, sdt, dia_chi, promote_if_complete: true }),
+        });
+        closeEditModal();
+        await refreshOrdersAndFeed();
+        if (res.status === "PROMOTED" && res.order) {
+          showToast(`Đã bổ sung đủ thông tin và tạo đơn ${res.order.order_id} (DRAFT).`, "success");
+        } else {
+          showToast(`Đã cập nhật phiên chờ của ${pendingUserId}.`, "info");
+        }
+      } else {
+        await apiFetch(`/api/orders/${encodeURIComponent(orderId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ items, sdt, dia_chi }),
+        });
+        closeEditModal();
+        await refreshOrdersAndFeed();
+        showToast(`Đã cập nhật đơn ${orderId}.`, "success");
+      }
     } catch (err) {
       const errBox = $("#editModalError");
       errBox.textContent = err.message;
