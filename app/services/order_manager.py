@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
+from rapidfuzz import fuzz
 
 from app.nlp.linker import _build_suggested_question, link_entities_to_order, needs_detailed_address
 from app.nlp.normalizer import normalize_comment, strip_accents, to_nfc
@@ -216,6 +217,7 @@ class OrderManager:
         self.pending_sessions: dict[str, PendingSession] = {}
         self.feed: list[AnalyzeResponse] = []
         self.comments_by_id: dict[str, UserCommentSummary] = {}
+        self.recent_user_comments: dict[str, list[str]] = {}
         self._order_seq: int = 0
 
     @staticmethod
@@ -254,6 +256,7 @@ class OrderManager:
         self.pending_sessions.clear()
         self.feed.clear()
         self.comments_by_id.clear()
+        self.recent_user_comments.clear()
         self.user_names = dict(self._default_user_names)
         self._order_seq = 0
 
@@ -503,6 +506,20 @@ class OrderManager:
         )
         return linked.items, linked.sdt, linked.dia_chi
 
+    def _is_duplicate_user_comment(self, user_id: str, normalized_text: str, threshold: float = 90.0) -> bool:
+        """Check whether the user recently sent a near-identical normalized comment."""
+        clean = _norm_text(normalized_text)
+        if not clean:
+            return False
+        history = self.recent_user_comments.setdefault(user_id, [])
+        for prev in history:
+            if clean == prev or fuzz.ratio(clean, prev) >= threshold:
+                return True
+        history.append(clean)
+        if len(history) > 20:
+            del history[0]
+        return False
+
     def analyze_comment(
         self,
         comment_id: str,
@@ -528,8 +545,20 @@ class OrderManager:
         suggested_question: str | None = meta.suggested_question
         warning: str | None = None
 
+        is_dup_comment = (
+            intent not in {"SUA_DON", "HUY_DON"}
+            and self._is_duplicate_user_comment(user_id, meta.normalized_text)
+        )
+
+        # 0. Duplicate comment from the same user -> skip order creation/merging
+        if is_dup_comment:
+            order_action = "NO_ORDER"
+            draft_order_id = None
+            suggested_question = None
+            warning = "Trùng bình luận trước đó của cùng người dùng (đã bỏ qua tạo đơn)."
+
         # 1. DAT_HANG or KHAC follow-up carrying entities while user has active pending session
-        if intent == "DAT_HANG" or (has_pending and intent == "KHAC" and has_order_entities):
+        elif intent == "DAT_HANG" or (has_pending and intent == "KHAC" and has_order_entities):
             if intent == "KHAC":
                 inc_items, inc_sdt, inc_dia_chi = self._extract_order_payload_from_khac(raw_text, pred.entities)
             else:
