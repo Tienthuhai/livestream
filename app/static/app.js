@@ -1009,6 +1009,12 @@
   }
 
   // Event listeners
+  const TAB_TITLES = {
+    workspace: "Bàn chốt đơn Livestream",
+    catalog: "Danh mục SKU & Tồn kho",
+    evaluation: "Đánh giá mô hình & POS Ablation",
+  };
+
   $$(".nav-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
       $$(".nav-tab").forEach((b) => b.classList.remove("active"));
@@ -1016,6 +1022,9 @@
       btn.classList.add("active");
       const target = btn.dataset.tab;
       $(`#tab-${target}`).classList.add("active");
+      if ($("#pageTitle") && TAB_TITLES[target]) {
+        $("#pageTitle").textContent = TAB_TITLES[target];
+      }
     });
   });
 

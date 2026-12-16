@@ -196,9 +196,4 @@ class CatalogMatcher:
         if len(candidates) == 1:
             return "matched", None
 
-        sku_list = ", ".join(it.ma for it in candidates[:4])
-        suffix = "..." if len(candidates) > 4 else ""
-        return (
-            "ambiguous_sku",
-            f"'{san_pham}' khớp {len(candidates)} SKU ({sku_list}{suffix}) — cần người bán chọn mã chính xác.",
-        )
+        return "ambiguous_sku", None

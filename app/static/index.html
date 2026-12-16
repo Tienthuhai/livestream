@@ -3,94 +3,137 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Livestream Chốt Đơn AI — Seller Workstation</title>
+  <title>Livestream Chốt Đơn AI — OrderAI Dashboard</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <div class="brand-logo">AI</div>
-        <div>
-          <div class="brand-title-row">
-            <h1>Livestream Chốt Đơn AI</h1>
-            <span class="live-badge"><i class="live-dot"></i>LIVE DEMO</span>
-          </div>
-          <p class="subtitle">Vietnamese Social-Commerce NLP Pipeline · Seller-in-the-Loop</p>
+  <div class="app-shell">
+    <!-- LEFT SIDEBAR (Orderio-inspired slim SaaS rail) -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-logo">O</div>
+        <div class="brand-text">
+          <span class="brand-name">OrderAI</span>
+          <span class="brand-sub">Livestream POS</span>
         </div>
+        <span class="live-badge"><i class="live-dot"></i>LIVE</span>
       </div>
 
+      <div class="sidebar-section-label">QUẢN LÝ</div>
       <nav class="nav-tabs" role="tablist">
-        <button class="nav-tab active" data-tab="workspace" type="button">Bàn chốt đơn &amp; Stream</button>
-        <button class="nav-tab" data-tab="evaluation" type="button">POS Ablation &amp; Đánh giá</button>
-        <button class="nav-tab" data-tab="catalog" type="button">Danh mục SKU</button>
+        <button class="nav-tab active" data-tab="workspace" type="button">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>Chốt đơn &amp; Stream</span>
+        </button>
+        <button class="nav-tab" data-tab="catalog" type="button">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"/></svg>
+          <span>Danh mục SKU</span>
+        </button>
+        <button class="nav-tab" data-tab="evaluation" type="button">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 3 5-6"/></svg>
+          <span>Đánh giá &amp; POS</span>
+        </button>
       </nav>
 
-      <div class="topbar-right">
-        <span class="pill pill-safe" title="Hệ thống chỉ tạo đơn DRAFT; chỉ người bán mới có thể xác nhận CONFIRMED.">
-          An toàn: Chỉ tạo đơn nháp
-        </span>
-      </div>
-    </div>
+      <div class="sidebar-spacer"></div>
 
-    <div class="control-bar">
-      <div class="control-bar-inner">
-        <div class="progress-wrap">
-          <div class="progress-text">
-            <span>Luồng bình luận CSV</span>
-            <strong id="streamProgressText">0 / 0</strong>
-          </div>
-          <div class="progress-bar">
-            <div class="progress-fill" id="streamProgressFill" style="width: 0%;"></div>
-          </div>
+      <div class="sidebar-safe-card" title="Hệ thống chỉ tạo đơn DRAFT; chỉ người bán mới có thể xác nhận CONFIRMED.">
+        <div class="safe-title">
+          <span class="safe-dot"></span>
+          Chế độ an toàn
+        </div>
+        <p class="safe-desc">Hệ thống chỉ tạo đơn nháp (<strong>DRAFT</strong>). Chỉ người bán mới có quyền chốt đơn.</p>
+      </div>
+    </aside>
+
+    <!-- MAIN CONTENT SHELL -->
+    <div class="main-shell">
+      <!-- CLEAN TOP BAR -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="pageTitle">Bàn chốt đơn Livestream</h1>
+          <span class="topbar-sub">Theo dõi bình luận Facebook theo thời gian thực · Tự động tách đơn nháp</span>
         </div>
 
-        <div class="btn-group">
-          <button id="btnNextComment" class="btn btn-primary btn-sm" type="button">Next Comment</button>
-          <button id="btnAutoPlay" class="btn btn-secondary btn-sm" type="button">▶ Tự động phát</button>
-          <button id="btnRunAll" class="btn btn-secondary btn-sm" type="button">Chạy hết</button>
-          <button id="btnResetStream" class="btn btn-ghost btn-sm" type="button">Reset</button>
-        </div>
-      </div>
-    </div>
-  </header>
-
-  <main class="container">
-    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
-
-    <!-- TAB 1: WORKSPACE -->
-    <section id="tab-workspace" class="tab-panel active">
-      <div class="workspace-grid">
-        <!-- LEFT COLUMN: LIVE TESTER + COMMENT FEED -->
-        <div class="col-stream">
-          <section class="card tester-card">
-            <div class="card-header compact-header">
-              <div>
-                <h2>Gửi bình luận thử nghiệm</h2>
-                <p class="hint-text">Mô phỏng khách bình luận trực tiếp trên livestream</p>
-              </div>
-              <button id="btnTogglePresets" type="button" class="link-btn">Ẩn/hiện mẫu nhanh</button>
+        <div class="stream-controls">
+          <div class="progress-wrap">
+            <div class="progress-text">
+              <span>CSV Stream</span>
+              <strong id="streamProgressText">0 / 0</strong>
             </div>
+            <div class="progress-bar">
+              <div class="progress-fill" id="streamProgressFill" style="width: 0%;"></div>
+            </div>
+          </div>
+          <div class="btn-group">
+            <button id="btnNextComment" class="btn btn-accent btn-sm" type="button">Next Comment</button>
+            <button id="btnAutoPlay" class="btn btn-outline btn-sm" type="button">▶ Tự động phát</button>
+            <button id="btnRunAll" class="btn btn-outline btn-sm" type="button">Chạy hết</button>
+            <button id="btnResetStream" class="btn btn-subtle btn-sm" type="button">Reset</button>
+          </div>
+        </div>
+      </header>
+
+      <main class="container">
+        <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+        <!-- TAB 1: WORKSPACE -->
+        <section id="tab-workspace" class="tab-panel active">
+          <!-- KPI STRIP -->
+          <div class="kpi-strip">
+            <button type="button" class="kpi-box kpi-pending" data-kpi-filter="PENDING" title="Phiên đang chờ khách bổ sung thông tin">
+              <div class="kpi-icon">⏳</div>
+              <div class="kpi-meta">
+                <span class="kpi-label">Chờ bổ sung</span>
+                <span class="kpi-val" id="kpiPending">0</span>
+              </div>
+            </button>
+            <button type="button" class="kpi-box kpi-draft" data-kpi-status="DRAFT" title="Lọc đơn nháp chờ người bán chốt">
+              <div class="kpi-icon">📝</div>
+              <div class="kpi-meta">
+                <span class="kpi-label">Đơn nháp (DRAFT)</span>
+                <span class="kpi-val" id="kpiDraft">0</span>
+              </div>
+            </button>
+            <button type="button" class="kpi-box kpi-confirmed" data-kpi-status="CONFIRMED" title="Lọc đơn đã xác nhận">
+              <div class="kpi-icon">✓</div>
+              <div class="kpi-meta">
+                <span class="kpi-label">Đã chốt (CONFIRMED)</span>
+                <span class="kpi-val" id="kpiConfirmed">0</span>
+              </div>
+            </button>
+            <button type="button" class="kpi-box kpi-cancelled" data-kpi-status="CANCELLED" title="Lọc đơn đã hủy">
+              <div class="kpi-icon">✕</div>
+              <div class="kpi-meta">
+                <span class="kpi-label">Đã hủy (CANCELLED)</span>
+                <span class="kpi-val" id="kpiCancelled">0</span>
+              </div>
+            </button>
+          </div>
+
+          <!-- COMPACT LIVE COMMENT TESTER BAR -->
+          <section class="card tester-card">
             <form id="analyzeForm" class="analyze-form">
               <div class="form-row">
                 <div class="field field-user">
-                  <label for="inputUserId">ID người dùng</label>
-                  <input id="inputUserId" type="text" value="u_live_01" placeholder="vd: u01" required />
+                  <label for="inputUserId">ID khách</label>
+                  <input id="inputUserId" type="text" value="u_live_01" placeholder="u01" required />
                 </div>
                 <div class="field field-username">
                   <label for="inputUserName">Tên hiển thị</label>
-                  <input id="inputUserName" type="text" value="Nguyễn Thảo Nhi" placeholder="vd: Minh Anh" />
+                  <input id="inputUserName" type="text" value="Nguyễn Thảo Nhi" placeholder="Minh Anh" />
                 </div>
                 <div class="field field-content">
-                  <label for="inputContent">Nội dung bình luận</label>
+                  <label for="inputContent">Bình luận mô phỏng (Real-time Tester)</label>
                   <input id="inputContent" type="text" placeholder="Nhập bình luận livestream (có dấu hoặc không dấu)..." required />
                 </div>
                 <div class="field field-submit">
-                  <button id="btnAnalyze" class="btn btn-primary" type="submit">Analyze</button>
+                  <button id="btnAnalyze" class="btn btn-dark" type="submit">Analyze</button>
+                  <button id="btnTogglePresets" type="button" class="btn btn-outline btn-sm" title="Hiện/ẩn các câu mẫu thử nhanh">Mẫu nhanh</button>
                 </div>
               </div>
-              <div id="presetRow" class="preset-row">
-                <span class="preset-label">Mẫu nhanh:</span>
+              <div id="presetRow" class="preset-row hidden">
+                <span class="preset-label">Chọn nhanh:</span>
                 <button type="button" class="preset-chip" data-user="u_demo1" data-name="Trần Ngọc Ánh" data-text="c ơi lấy e 2 áo thun đen sz M vs 1 quần jean L, ship q7 nha 0900000000">Mẫu PDF (c001)</button>
                 <button type="button" class="preset-chip" data-user="u_demo2" data-name="Lê Hoàng Yến" data-text="lay e 1 ao so mi ke soc xanh sz L">Bước 1: Thiếu TT</button>
                 <button type="button" class="preset-chip" data-user="u_demo2" data-name="Lê Hoàng Yến" data-text="0911222333 15 Nguyễn Trãi, Q1">Bước 2: Bổ sung KHAC</button>
@@ -100,135 +143,120 @@
             </form>
           </section>
 
-          <section class="card feed-card">
+          <!-- TWO-COLUMN WORKSPACE: CLEAN FEED + CLEAN ORDER TICKETS -->
+          <div class="workspace-grid">
+            <!-- LEFT COLUMN: COMMENT STREAM -->
+            <section class="card feed-card">
+              <div class="card-header">
+                <div>
+                  <div class="feed-title-line">
+                    <h2>Luồng bình luận (<span id="feedCount">0</span>)</h2>
+                    <label class="toggle-ner" title="Bật/tắt tô màu thực thể NER trong bình luận">
+                      <input id="toggleNerHighlight" type="checkbox" checked />
+                      <span>Tô màu NER</span>
+                    </label>
+                  </div>
+                  <div id="nerLegend" class="ner-legend">
+                    <span class="legend-item"><i class="dot ner-SL"></i>SL</span>
+                    <span class="legend-item"><i class="dot ner-SP"></i>SP</span>
+                    <span class="legend-item"><i class="dot ner-MA"></i>MA</span>
+                    <span class="legend-item"><i class="dot ner-MAU"></i>MAU</span>
+                    <span class="legend-item"><i class="dot ner-SIZE"></i>SIZE</span>
+                    <span class="legend-item"><i class="dot ner-SDT"></i>SDT</span>
+                    <span class="legend-item"><i class="dot ner-DIA_CHI"></i>DIA_CHI</span>
+                  </div>
+                </div>
+                <div class="filter-pills" id="feedFilters">
+                  <button type="button" class="filter-pill active" data-intent="ALL">Tất cả</button>
+                  <button type="button" class="filter-pill" data-intent="DAT_HANG">Đặt hàng</button>
+                  <button type="button" class="filter-pill" data-intent="SUA_DON">Sửa đơn</button>
+                  <button type="button" class="filter-pill" data-intent="HUY_DON">Hủy đơn</button>
+                  <button type="button" class="filter-pill" data-intent="HOI_THONG_TIN">Hỏi</button>
+                  <button type="button" class="filter-pill" data-intent="KHAC">Khác</button>
+                </div>
+              </div>
+              <div id="feedList" class="feed-list">
+                <div class="empty-state">
+                  Chưa có bình luận nào. Nhấn <strong>Next Comment</strong>, <strong>Tự động phát</strong> hoặc <strong>Chạy hết</strong> để bắt đầu.
+                </div>
+              </div>
+            </section>
+
+            <!-- RIGHT COLUMN: PENDING + ORDER QUEUE -->
+            <div class="col-orders">
+              <section class="card pending-card" id="pendingSection">
+                <div class="card-header compact-header">
+                  <div>
+                    <h2>Đang chờ khách bổ sung</h2>
+                    <p class="hint-text">Thiếu màu, size, SĐT hoặc địa chỉ chi tiết</p>
+                  </div>
+                  <span class="count-badge" id="pendingCount">0</span>
+                </div>
+                <div id="pendingList" class="pending-list">
+                  <div class="empty-state compact">Chưa có khách nào đang chờ bổ sung.</div>
+                </div>
+              </section>
+
+              <section class="card orders-card">
+                <div class="card-header">
+                  <div>
+                    <h2>Hàng đợi duyệt &amp; chốt đơn</h2>
+                    <p class="hint-text">Đối chiếu bình luận gốc của khách rồi bấm Xác nhận chốt đơn</p>
+                  </div>
+                  <div class="filter-pills" id="orderFilters">
+                    <button type="button" class="filter-pill active" data-status="ALL">Tất cả</button>
+                    <button type="button" class="filter-pill" data-status="DRAFT">DRAFT</button>
+                    <button type="button" class="filter-pill" data-status="CONFIRMED">CONFIRMED</button>
+                    <button type="button" class="filter-pill" data-status="CANCELLED">CANCELLED</button>
+                  </div>
+                </div>
+                <div id="ordersList" class="orders-list">
+                  <div class="empty-state">Chưa có đơn hàng nào được tạo.</div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: EVALUATION & POS ABLATION -->
+        <section id="tab-evaluation" class="tab-panel">
+          <div id="evaluationContent" class="eval-layout">
+            <div class="empty-state">Đang tải dữ liệu đánh giá từ <code>reports/evaluation_report.json</code>...</div>
+          </div>
+        </section>
+
+        <!-- TAB 3: CATALOG -->
+        <section id="tab-catalog" class="tab-panel">
+          <section class="card">
             <div class="card-header">
               <div>
-                <div class="feed-title-line">
-                  <h2>Luồng bình luận (<span id="feedCount">0</span>)</h2>
-                  <label class="toggle-ner" title="Bật/tắt tô màu thực thể NER trong bình luận">
-                    <input id="toggleNerHighlight" type="checkbox" checked />
-                    <span>Tô màu NER</span>
-                  </label>
-                </div>
-                <div id="nerLegend" class="ner-legend">
-                  <span class="legend-item"><i class="dot ner-SL"></i>SL</span>
-                  <span class="legend-item"><i class="dot ner-SP"></i>SP</span>
-                  <span class="legend-item"><i class="dot ner-MA"></i>MA</span>
-                  <span class="legend-item"><i class="dot ner-MAU"></i>MAU</span>
-                  <span class="legend-item"><i class="dot ner-SIZE"></i>SIZE</span>
-                  <span class="legend-item"><i class="dot ner-SDT"></i>SDT</span>
-                  <span class="legend-item"><i class="dot ner-DIA_CHI"></i>DIA_CHI</span>
-                </div>
+                <h2>Danh mục sản phẩm (Catalog SKU)</h2>
+                <p class="hint-text">Tồn kho tự động trừ khi người bán xác nhận chốt đơn (CONFIRMED).</p>
               </div>
-              <div class="filter-pills" id="feedFilters">
-                <button type="button" class="filter-pill active" data-intent="ALL">Tất cả</button>
-                <button type="button" class="filter-pill" data-intent="DAT_HANG">Đặt hàng</button>
-                <button type="button" class="filter-pill" data-intent="SUA_DON">Sửa đơn</button>
-                <button type="button" class="filter-pill" data-intent="HUY_DON">Hủy đơn</button>
-                <button type="button" class="filter-pill" data-intent="HOI_THONG_TIN">Hỏi</button>
-                <button type="button" class="filter-pill" data-intent="KHAC">Khác</button>
+              <div class="catalog-search-wrap">
+                <input id="catalogSearch" type="search" placeholder="Tìm theo mã, tên, màu, size..." />
               </div>
             </div>
-            <div id="feedList" class="feed-list">
-              <div class="empty-state">
-                Chưa có bình luận nào. Nhấn <strong>Next Comment</strong>, <strong>Tự động phát</strong> hoặc <strong>Chạy hết</strong> để mô phỏng livestream.
-              </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Mã SKU</th>
+                    <th>Tên sản phẩm</th>
+                    <th>Màu</th>
+                    <th>Size</th>
+                    <th>Giá (VND)</th>
+                    <th>Tồn kho</th>
+                  </tr>
+                </thead>
+                <tbody id="catalogTableBody"></tbody>
+              </table>
             </div>
           </section>
-        </div>
-
-        <!-- RIGHT COLUMN: KPIs + PENDING + SELLER ORDER QUEUE -->
-        <div class="col-orders">
-          <div class="kpi-strip">
-            <button type="button" class="kpi-box kpi-pending" data-kpi-filter="PENDING" title="Phiên đang chờ khách bổ sung thông tin">
-              <span class="kpi-val" id="kpiPending">0</span>
-              <span class="kpi-label">Chờ bổ sung</span>
-            </button>
-            <button type="button" class="kpi-box kpi-draft" data-kpi-status="DRAFT" title="Lọc đơn nháp chờ người bán chốt">
-              <span class="kpi-val" id="kpiDraft">0</span>
-              <span class="kpi-label">DRAFT chờ duyệt</span>
-            </button>
-            <button type="button" class="kpi-box kpi-confirmed" data-kpi-status="CONFIRMED" title="Lọc đơn đã xác nhận">
-              <span class="kpi-val" id="kpiConfirmed">0</span>
-              <span class="kpi-label">CONFIRMED</span>
-            </button>
-            <button type="button" class="kpi-box kpi-cancelled" data-kpi-status="CANCELLED" title="Lọc đơn đã hủy">
-              <span class="kpi-val" id="kpiCancelled">0</span>
-              <span class="kpi-label">CANCELLED</span>
-            </button>
-          </div>
-
-          <section class="card pending-card" id="pendingSection">
-            <div class="card-header compact-header">
-              <div>
-                <h2>Đang chờ khách bổ sung</h2>
-                <p class="hint-text">Chưa đủ màu/size/SĐT/địa chỉ để lên đơn nháp</p>
-              </div>
-              <span class="count-badge" id="pendingCount">0</span>
-            </div>
-            <div id="pendingList" class="pending-list">
-              <div class="empty-state compact">Không có khách nào đang chờ bổ sung thông tin.</div>
-            </div>
-          </section>
-
-          <section class="card orders-card">
-            <div class="card-header">
-              <div>
-                <h2>Hàng đợi duyệt &amp; chốt đơn</h2>
-                <p class="hint-text">Kiểm tra bình luận gốc của khách trước khi bấm Xác nhận chốt đơn</p>
-              </div>
-              <div class="filter-pills" id="orderFilters">
-                <button type="button" class="filter-pill active" data-status="ALL">Tất cả</button>
-                <button type="button" class="filter-pill" data-status="DRAFT">DRAFT</button>
-                <button type="button" class="filter-pill" data-status="CONFIRMED">CONFIRMED</button>
-                <button type="button" class="filter-pill" data-status="CANCELLED">CANCELLED</button>
-              </div>
-            </div>
-            <div id="ordersList" class="orders-list">
-              <div class="empty-state">Chưa có đơn hàng nào được tạo.</div>
-            </div>
-          </section>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 2: EVALUATION & POS ABLATION -->
-    <section id="tab-evaluation" class="tab-panel">
-      <div id="evaluationContent" class="eval-layout">
-        <div class="empty-state">Đang tải dữ liệu đánh giá từ <code>reports/evaluation_report.json</code>...</div>
-      </div>
-    </section>
-
-    <!-- TAB 3: CATALOG -->
-    <section id="tab-catalog" class="tab-panel">
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <h2>Danh mục sản phẩm (Catalog SKU)</h2>
-            <p class="hint-text">Mã SKU chỉ tự động điền khi sản phẩm + màu + size khớp duy nhất 1 dòng trong catalog.</p>
-          </div>
-          <div class="catalog-search-wrap">
-            <input id="catalogSearch" type="search" placeholder="Tìm theo mã, tên, màu, size..." />
-          </div>
-        </div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Mã SKU</th>
-                <th>Tên sản phẩm</th>
-                <th>Màu</th>
-                <th>Size</th>
-                <th>Giá (VND)</th>
-                <th>Tồn kho</th>
-              </tr>
-            </thead>
-            <tbody id="catalogTableBody"></tbody>
-          </table>
-        </div>
-      </section>
-    </section>
-  </main>
+        </section>
+      </main>
+    </div>
+  </div>
 
   <!-- CUSTOMER COMMENT HISTORY DRAWER -->
   <div id="historyDrawerBackdrop" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="historyDrawerTitle">
@@ -247,7 +275,7 @@
     </aside>
   </div>
 
-  <!-- EDIT DRAFT ORDER MODAL -->
+  <!-- EDIT DRAFT / PENDING MODAL -->
   <div id="editModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="editModalTitle">
     <div class="modal">
       <div class="modal-header">
@@ -273,13 +301,13 @@
 
         <div class="modal-items-header">
           <h4>Danh sách sản phẩm</h4>
-          <button id="btnAddItemRow" type="button" class="btn btn-secondary btn-sm">+ Thêm sản phẩm</button>
+          <button id="btnAddItemRow" type="button" class="btn btn-outline btn-sm">+ Thêm sản phẩm</button>
         </div>
         <div id="editItemsContainer" class="edit-items-container"></div>
 
         <div class="modal-footer">
-          <button id="btnCancelModal" type="button" class="btn btn-ghost">Hủy bỏ</button>
-          <button id="btnSaveModal" type="submit" class="btn btn-primary">Lưu thay đổi (Save Draft)</button>
+          <button id="btnCancelModal" type="button" class="btn btn-outline">Hủy bỏ</button>
+          <button id="btnSaveModal" type="submit" class="btn btn-dark">Lưu thay đổi (Save Draft)</button>
         </div>
       </form>
     </div>
