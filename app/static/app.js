@@ -32,6 +32,7 @@
     showNer: true,
     autoPlayTimer: null,
     activeHistoryUserId: null,
+    selectedTarget: null,
   };
 
   // DOM helpers
@@ -324,62 +325,76 @@
     `;
   }
 
+  function ensureValidSelection(preferNextDraft = false) {
+    const drafts = [...state.orders]
+      .filter((o) => o.status === "DRAFT")
+      .sort((a, b) => b.order_id.localeCompare(a.order_id));
+
+    if (!preferNextDraft && state.selectedTarget) {
+      if (state.selectedTarget.type === "order") {
+        const exists = state.orders.find((o) => o.order_id === state.selectedTarget.id);
+        if (exists) return;
+      } else if (state.selectedTarget.type === "pending") {
+        const exists = state.pendingSessions.find((p) => p.user_id === state.selectedTarget.id);
+        if (exists) return;
+      }
+    }
+
+    if (drafts.length > 0) {
+      state.selectedTarget = { type: "order", id: drafts[0].order_id };
+      return;
+    }
+    if (state.pendingSessions.length > 0) {
+      state.selectedTarget = { type: "pending", id: state.pendingSessions[0].user_id };
+      return;
+    }
+    if (state.orders.length > 0) {
+      const sorted = [...state.orders].sort((a, b) => b.order_id.localeCompare(a.order_id));
+      state.selectedTarget = { type: "order", id: sorted[0].order_id };
+      return;
+    }
+    state.selectedTarget = null;
+  }
+
   function renderPending() {
     const container = $("#pendingList");
     $("#pendingCount").textContent = String(state.pendingSessions.length);
 
     if (state.pendingSessions.length === 0) {
-      container.innerHTML = `<div class="empty-state compact">Không có khách nào đang chờ bổ sung thông tin.</div>`;
+      container.innerHTML = `<div class="empty-state compact">Không có khách nào đang chờ bổ sung.</div>`;
       return;
     }
 
     container.innerHTML = state.pendingSessions
       .map((sess) => {
         if (sess.user_name) state.userNames[sess.user_id] = sess.user_name;
+        const uname = resolveUserName(sess.user_id, sess.user_name);
+        const isSel =
+          state.selectedTarget &&
+          state.selectedTarget.type === "pending" &&
+          state.selectedTarget.id === sess.user_id;
+
         const itemsText =
           (sess.items || [])
-            .map((it) => `${it.so_luong}x ${it.san_pham || "?"} (${it.mau || "?"}, ${it.size || "?"})${it.ma ? ` [${it.ma}]` : ""}`)
-            .join(" | ") || "Chưa có sản phẩm";
-
-        const warnHtml = [
-          ...(sess.stock_warnings || []).map((w) => `<div class="alert alert-warning">${escapeHtml(w)}</div>`),
-          ...(sess.catalog_warnings || []).map((w) => `<div class="alert alert-catalog">${escapeHtml(w)}</div>`),
-        ].join("");
+            .map((it) => `${it.so_luong}x ${it.san_pham || "SP"}`)
+            .join(", ") || "Chưa rõ sản phẩm";
+        const lastCmt =
+          sess.source_comments && sess.source_comments.length > 0
+            ? sess.source_comments[sess.source_comments.length - 1].content
+            : "";
 
         return `
-          <div class="pending-item">
-            <div class="feed-item-top">
-              <div class="feed-meta-left">
-                ${renderUserIdentityHtml(sess.user_id, sess.user_name, "sm")}
-                <span class="badge badge-needs-info">NEEDS_INFO</span>
+          <div class="pending-ticket select-pending-ticket ${isSel ? "is-selected" : ""}" data-user-id="${escapeHtml(sess.user_id)}" role="button" tabindex="0">
+            <div class="ticket-top">
+              <div class="ticket-user">
+                <span class="avatar-circle sm" style="background:${getAvatarColor(sess.user_id)}">${escapeHtml(getInitials(uname, sess.user_id))}</span>
+                <span class="ticket-user-name">${escapeHtml(uname)}</span>
+                <span class="uid-pill">${escapeHtml(sess.user_id)}</span>
               </div>
-              <button type="button" class="history-pill-btn open-user-history" data-user-id="${escapeHtml(sess.user_id)}">
-                Lịch sử (${countUserComments(sess.user_id)} cmt)
-              </button>
+              <span class="badge badge-needs-info">Thiếu TT</span>
             </div>
-            ${renderSourceCommentsBox(sess.source_comments, sess.user_id, sess.source_comment_ids)}
-            <div class="extracted-line">
-              <span class="extracted-pill">${escapeHtml(itemsText)}</span>
-              ${sess.sdt ? `<span class="extracted-pill">SĐT: <strong>${escapeHtml(sess.sdt)}</strong></span>` : ""}
-              ${sess.dia_chi ? `<span class="extracted-pill">ĐC: <strong>${escapeHtml(sess.dia_chi)}</strong></span>` : ""}
-            </div>
-            <div class="hint-text">Còn thiếu: <strong>${escapeHtml((sess.thieu || []).join(", "))}</strong></div>
-            ${warnHtml}
-            ${
-              sess.suggested_question
-                ? `<div class="followup-box">
-                    <span>${escapeHtml(sess.suggested_question)}</span>
-                    <button type="button" class="btn btn-outline btn-sm copy-reply-btn" data-reply="${escapeHtml(sess.suggested_question)}">Copy</button>
-                  </div>`
-                : ""
-            }
-            <div class="pending-actions">
-              <span class="hint-text">Người bán có thể bổ sung tay ngay:</span>
-              <div class="btn-group">
-                <button type="button" class="btn btn-outline btn-sm cancel-pending-btn" data-user-id="${escapeHtml(sess.user_id)}">Bỏ qua</button>
-                <button type="button" class="btn btn-primary btn-sm edit-pending-btn" data-user-id="${escapeHtml(sess.user_id)}">Bổ sung &amp; Lên đơn</button>
-              </div>
-            </div>
+            <div class="ticket-summary">${escapeHtml(itemsText)} · Thiếu: <strong>${escapeHtml((sess.thieu || []).join(", "))}</strong></div>
+            ${lastCmt ? `<div class="ticket-comment-preview">“${escapeHtml(lastCmt)}”</div>` : ""}
           </div>
         `;
       })
@@ -399,7 +414,7 @@
     });
 
     if (filtered.length === 0) {
-      container.innerHTML = `<div class="empty-state">${
+      container.innerHTML = `<div class="empty-state compact">${
         state.orders.length === 0
           ? "Chưa có đơn hàng nào được tạo."
           : "Không có đơn hàng nào thuộc trạng thái đang lọc."
@@ -416,145 +431,281 @@
     container.innerHTML = ordered
       .map((order) => {
         if (order.user_name) state.userNames[order.user_id] = order.user_name;
-        const backendPrices = Array.isArray(order.item_prices) ? order.item_prices : [];
-        const backendStock = Array.isArray(order.item_stock) ? order.item_stock : [];
-        let estTotal = typeof order.estimated_total === "number" ? order.estimated_total : 0;
-        let hasPrice = typeof order.estimated_total === "number";
+        const uname = resolveUserName(order.user_id, order.user_name);
+        const isSel =
+          state.selectedTarget &&
+          state.selectedTarget.type === "order" &&
+          state.selectedTarget.id === order.order_id;
 
-        const rowsHtml = (order.items || [])
-          .map((it, idx) => {
-            const cat = it.ma ? state.catalogByMa[it.ma] : null;
-            let priceCell = "—";
-            const linePrice =
-              typeof backendPrices[idx] === "number"
-                ? backendPrices[idx]
-                : cat && typeof cat.gia === "number"
-                ? cat.gia * it.so_luong
-                : null;
-            if (typeof linePrice === "number") {
-              if (typeof order.estimated_total !== "number") {
-                hasPrice = true;
-                estTotal += linePrice;
-              }
-              priceCell = formatVnd(linePrice);
-            }
+        const itemsSummary = (order.items || [])
+          .map((it) => `${it.so_luong}x ${it.san_pham || "SP"}${it.mau ? ` ${it.mau}` : ""}${it.size ? ` ${it.size}` : ""}`)
+          .join(", ");
 
-            const availStock =
-              typeof backendStock[idx] === "number"
-                ? backendStock[idx]
-                : cat && typeof cat.ton_kho === "number"
-                ? cat.ton_kho
-                : null;
-            let stockCell = "";
-            if (availStock !== null && order.status === "DRAFT") {
-              if (it.so_luong > availStock) {
-                stockCell = ` <span class="stock-pill is-short">Thiếu (còn ${availStock})</span>`;
-              } else if (availStock <= 5) {
-                stockCell = ` <span class="stock-pill is-low">Còn ${availStock}</span>`;
-              } else {
-                stockCell = ` <span class="stock-pill">Còn ${availStock}</span>`;
-              }
-            }
-
-            return `
-              <tr>
-                <td>${escapeHtml(it.san_pham || "—")}</td>
-                <td>${it.ma ? `<span class="sku-pill">${escapeHtml(it.ma)}</span>${stockCell}` : '<span class="conf-text">Chưa định danh</span>'}</td>
-                <td>${escapeHtml(it.mau || "—")}</td>
-                <td>${escapeHtml(it.size || "—")}</td>
-                <td><strong>${it.so_luong}</strong></td>
-                <td>${priceCell}</td>
-              </tr>
-            `;
-          })
-          .join("");
-
-        const dupBadge =
-          order.duplicate_warning && order.status !== "CANCELLED"
-            ? `<span class="badge badge-duplicate">TRÙNG ĐƠN</span>`
+        const lastCmt =
+          order.source_comments && order.source_comments.length > 0
+            ? order.source_comments[order.source_comments.length - 1].content
             : "";
 
-        const autoFillBadge = order.auto_filled_contact
-          ? `<span class="badge badge-autofill" title="SĐT hoặc địa chỉ được lấy tự động từ đơn trước của khách này">SĐT/ĐC từ đơn trước</span>`
-          : "";
+        const priceText =
+          typeof order.estimated_total === "number" ? formatVnd(order.estimated_total) : "Chưa định giá";
 
-        const alertsHtml =
+        const warnCount =
           order.status === "DRAFT"
-            ? [
-                ...(order.stock_warnings || []).map((w) => `<div class="alert alert-warning">${escapeHtml(w)}</div>`),
-                ...(order.catalog_warnings || []).map((w) => `<div class="alert alert-catalog">${escapeHtml(w)}</div>`),
-              ].join("")
-            : "";
-
-        const totalNote = hasPrice
-          ? `Tạm tính: <strong>${formatVnd(estTotal)}</strong>${order.price_complete === false ? ' <span class="conf-text">(thiếu SKU)</span>' : ""}`
-          : "";
-
-        const historyHtml = (order.history || [])
-          .map((h) => `<li><strong>${escapeHtml(h.action)}</strong>${h.comment_id ? ` (${escapeHtml(h.comment_id)})` : ""}: ${escapeHtml(h.detail)}</li>`)
-          .join("");
-
-        let actionsHtml = "";
-        if (order.status === "DRAFT") {
-          actionsHtml = `
-            <div class="btn-group">
-              <button type="button" class="btn btn-outline btn-sm edit-order-btn" data-order-id="${escapeHtml(order.order_id)}">Sửa đơn</button>
-              <button type="button" class="btn btn-danger-outline btn-sm cancel-order-btn" data-order-id="${escapeHtml(order.order_id)}">Hủy đơn</button>
-              <button type="button" class="btn btn-success btn-sm confirm-order-btn" data-order-id="${escapeHtml(order.order_id)}">Xác nhận chốt đơn</button>
-            </div>
-          `;
-        } else if (order.status === "CONFIRMED") {
-          actionsHtml = `<span class="lock-note">Đã xác nhận bởi người bán (bất biến)</span>`;
-        } else {
-          actionsHtml = `<span class="cancel-note">Đơn đã hủy</span>`;
-        }
+            ? (order.stock_warnings || []).length + (order.catalog_warnings || []).length + (order.duplicate_warning ? 1 : 0)
+            : 0;
+        const warnTag = warnCount > 0 ? `<span class="badge badge-duplicate">${warnCount} lưu ý</span>` : "";
 
         return `
-          <article class="order-card is-${escapeHtml(order.status.toLowerCase())}">
-            <div class="order-header">
-              <div class="feed-meta-left">
-                ${renderUserIdentityHtml(order.user_id, order.user_name, "sm")}
-                <span class="order-id">${escapeHtml(order.order_id)}</span>
-                <span class="badge status-${escapeHtml(order.status)}">${escapeHtml(order.status)}</span>
-                ${dupBadge}
-                ${autoFillBadge}
+          <div class="ticket-card is-${escapeHtml(order.status.toLowerCase())} select-order-ticket ${isSel ? "is-selected" : ""}" data-order-id="${escapeHtml(order.order_id)}" role="button" tabindex="0">
+            <div class="ticket-top">
+              <div class="ticket-user">
+                <span class="avatar-circle sm" style="background:${getAvatarColor(order.user_id)}">${escapeHtml(getInitials(uname, order.user_id))}</span>
+                <span class="ticket-user-name">${escapeHtml(uname)}</span>
+                <span class="uid-pill">${escapeHtml(order.user_id)}</span>
               </div>
-              <span class="conf-text">${totalNote}</span>
+              <span class="badge status-${escapeHtml(order.status)}">${escapeHtml(order.status)}</span>
             </div>
-
-            ${renderSourceCommentsBox(order.source_comments, order.user_id, order.source_comment_ids)}
-            ${alertsHtml}
-
-            <table class="order-items-table">
-              <thead>
-                <tr>
-                  <th>Sản phẩm</th>
-                  <th>SKU</th>
-                  <th>Màu</th>
-                  <th>Size</th>
-                  <th>SL</th>
-                  <th>Tạm tính</th>
-                </tr>
-              </thead>
-              <tbody>${rowsHtml}</tbody>
-            </table>
-
-            <div class="order-contact">
-              <span><strong>SĐT:</strong> ${escapeHtml(order.sdt || "—")}</span>
-              <span><strong>Địa chỉ:</strong> ${escapeHtml(order.dia_chi || "—")}</span>
+            <div class="ticket-summary">${escapeHtml(itemsSummary)}</div>
+            ${lastCmt ? `<div class="ticket-comment-preview">“${escapeHtml(lastCmt)}”</div>` : ""}
+            <div class="ticket-bottom">
+              <span class="order-id">${escapeHtml(order.order_id)} ${warnTag}</span>
+              <span class="ticket-price">${escapeHtml(priceText)}</span>
             </div>
-
-            <div class="order-actions">
-              <details>
-                <summary class="hint-text" style="cursor:pointer;">Nhật ký đơn (${(order.history || []).length})</summary>
-                <ul class="history-list">${historyHtml}</ul>
-              </details>
-              ${actionsHtml}
-            </div>
-          </article>
+          </div>
         `;
       })
       .join("");
+  }
+
+  function renderInspector() {
+    const panel = $("#posInspector");
+    if (!state.selectedTarget) {
+      panel.innerHTML = `<div class="empty-state">Chọn một <strong>Thẻ đơn hàng</strong> hoặc <strong>Khách chờ bổ sung</strong> để xem bình luận của khách và xác nhận chốt đơn.</div>`;
+      return;
+    }
+
+    if (state.selectedTarget.type === "pending") {
+      const sess = state.pendingSessions.find((s) => s.user_id === state.selectedTarget.id);
+      if (!sess) {
+        panel.innerHTML = `<div class="empty-state">Phiên chờ này đã được xử lý.</div>`;
+        return;
+      }
+      const cmtCount = countUserComments(sess.user_id);
+      const receiptRows =
+        (sess.items || []).length > 0
+          ? sess.items
+              .map(
+                (it) => `
+                <div class="receipt-row">
+                  <div>
+                    <div class="receipt-item-name">${escapeHtml(it.san_pham || "(Chưa rõ sản phẩm)")}</div>
+                    <div class="receipt-item-meta">
+                      ${it.ma ? `<span class="sku-pill">${escapeHtml(it.ma)}</span>` : "<span>Chưa rõ SKU</span>"}
+                      <span>Màu: <strong>${escapeHtml(it.mau || "?")}</strong></span>
+                      <span>Size: <strong>${escapeHtml(it.size || "?")}</strong></span>
+                    </div>
+                  </div>
+                  <div class="receipt-item-right">
+                    <div class="receipt-qty">&times;${it.so_luong}</div>
+                  </div>
+                </div>`
+              )
+              .join("")
+          : `<div class="receipt-row"><span class="hint-text">Chưa trích xuất được sản phẩm.</span></div>`;
+
+      const warnHtml = [
+        ...(sess.stock_warnings || []).map((w) => `<div class="alert alert-warning">${escapeHtml(w)}</div>`),
+        ...(sess.catalog_warnings || []).map((w) => `<div class="alert alert-catalog">${escapeHtml(w)}</div>`),
+      ].join("");
+
+      panel.innerHTML = `
+        <div class="inspector-header">
+          <div class="feed-meta-left">
+            <span class="order-id">PHIÊN CHỜ</span>
+            <span class="badge badge-needs-info">NEEDS_INFO</span>
+          </div>
+          <button type="button" class="history-pill-btn open-user-history" data-user-id="${escapeHtml(sess.user_id)}">
+            Lịch sử (${cmtCount} cmt)
+          </button>
+        </div>
+
+        <div class="inspector-body">
+          <div class="inspector-customer-row">
+            ${renderUserIdentityHtml(sess.user_id, sess.user_name)}
+          </div>
+
+          ${renderSourceCommentsBox(sess.source_comments, sess.user_id, sess.source_comment_ids)}
+
+          <div class="receipt-list">${receiptRows}</div>
+
+          <div class="inspector-contact-card">
+            <div><strong>SĐT:</strong> ${escapeHtml(sess.sdt || "Chưa có")}</div>
+            <div><strong>Địa chỉ:</strong> ${escapeHtml(sess.dia_chi || "Chưa có")}</div>
+            <div><strong>Còn thiếu:</strong> <span style="color:#c2410c;font-weight:700;">${escapeHtml((sess.thieu || []).join(", "))}</span></div>
+          </div>
+
+          ${warnHtml}
+
+          ${
+            sess.suggested_question
+              ? `<div class="followup-box">
+                  <span><strong>Gợi ý hỏi khách:</strong> ${escapeHtml(sess.suggested_question)}</span>
+                  <button type="button" class="btn btn-outline btn-sm copy-reply-btn" data-reply="${escapeHtml(sess.suggested_question)}">Copy</button>
+                </div>`
+              : ""
+          }
+        </div>
+
+        <div class="inspector-footer">
+          <div class="checkout-actions">
+            <button type="button" class="btn btn-outline cancel-pending-btn" data-user-id="${escapeHtml(sess.user_id)}">Bỏ qua phiên</button>
+            <button type="button" class="btn btn-primary edit-pending-btn" data-user-id="${escapeHtml(sess.user_id)}">Bổ sung &amp; Lên đơn</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const order = state.orders.find((o) => o.order_id === state.selectedTarget.id);
+    if (!order) {
+      panel.innerHTML = `<div class="empty-state">Đơn hàng không còn tồn tại.</div>`;
+      return;
+    }
+
+    const cmtCount = countUserComments(order.user_id);
+    const backendPrices = Array.isArray(order.item_prices) ? order.item_prices : [];
+    const backendStock = Array.isArray(order.item_stock) ? order.item_stock : [];
+    let estTotal = typeof order.estimated_total === "number" ? order.estimated_total : 0;
+    let hasPrice = typeof order.estimated_total === "number";
+
+    const receiptRows = (order.items || [])
+      .map((it, idx) => {
+        const cat = it.ma ? state.catalogByMa[it.ma] : null;
+        const linePrice =
+          typeof backendPrices[idx] === "number"
+            ? backendPrices[idx]
+            : cat && typeof cat.gia === "number"
+            ? cat.gia * it.so_luong
+            : null;
+        if (typeof linePrice === "number" && typeof order.estimated_total !== "number") {
+          hasPrice = true;
+          estTotal += linePrice;
+        }
+        const availStock =
+          typeof backendStock[idx] === "number"
+            ? backendStock[idx]
+            : cat && typeof cat.ton_kho === "number"
+            ? cat.ton_kho
+            : null;
+        let stockBadge = "";
+        if (availStock !== null && order.status === "DRAFT") {
+          if (it.so_luong > availStock) {
+            stockBadge = `<span class="stock-pill is-short">Thiếu (còn ${availStock})</span>`;
+          } else if (availStock <= 5) {
+            stockBadge = `<span class="stock-pill is-low">Còn ${availStock}</span>`;
+          } else {
+            stockBadge = `<span class="stock-pill">Còn ${availStock}</span>`;
+          }
+        }
+
+        return `
+          <div class="receipt-row">
+            <div>
+              <div class="receipt-item-name">${escapeHtml(it.san_pham || "—")}</div>
+              <div class="receipt-item-meta">
+                ${it.ma ? `<span class="sku-pill">${escapeHtml(it.ma)}</span>` : "<span>Chưa rõ SKU</span>"}
+                <span>${escapeHtml(it.mau || "?")}</span>
+                <span>·</span>
+                <span>Size ${escapeHtml(it.size || "?")}</span>
+                ${stockBadge}
+              </div>
+            </div>
+            <div class="receipt-item-right">
+              <div class="receipt-qty">&times;${it.so_luong}</div>
+              <div class="receipt-price">${typeof linePrice === "number" ? formatVnd(linePrice) : "—"}</div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const dupBadge =
+      order.duplicate_warning && order.status !== "CANCELLED"
+        ? `<span class="badge badge-duplicate">TRÙNG ĐƠN</span>`
+        : "";
+    const autoFillBadge = order.auto_filled_contact
+      ? `<span class="badge badge-autofill">SĐT/ĐC từ đơn trước</span>`
+      : "";
+
+    const alertsHtml =
+      order.status === "DRAFT"
+        ? [
+            ...(order.stock_warnings || []).map((w) => `<div class="alert alert-warning">${escapeHtml(w)}</div>`),
+            ...(order.catalog_warnings || []).map((w) => `<div class="alert alert-catalog">${escapeHtml(w)}</div>`),
+          ].join("")
+        : "";
+
+    const historyHtml = (order.history || [])
+      .map((h) => `<li><strong>${escapeHtml(h.action)}</strong>${h.comment_id ? ` (${escapeHtml(h.comment_id)})` : ""}: ${escapeHtml(h.detail)}</li>`)
+      .join("");
+
+    let footerActions = "";
+    if (order.status === "DRAFT") {
+      footerActions = `
+        <div class="checkout-actions">
+          <button type="button" class="btn btn-outline edit-order-btn" data-order-id="${escapeHtml(order.order_id)}">Sửa đơn</button>
+          <button type="button" class="btn btn-danger-outline cancel-order-btn" data-order-id="${escapeHtml(order.order_id)}">Hủy đơn</button>
+          <button type="button" class="btn btn-success btn-lg btn-confirm-full confirm-order-btn" data-order-id="${escapeHtml(order.order_id)}">Xác nhận chốt đơn</button>
+        </div>
+      `;
+    } else if (order.status === "CONFIRMED") {
+      footerActions = `<div class="lock-note">Đã xác nhận bởi người bán (bất biến)</div>`;
+    } else {
+      footerActions = `<div class="cancel-note">Đơn đã hủy</div>`;
+    }
+
+    panel.innerHTML = `
+      <div class="inspector-header">
+        <div class="feed-meta-left">
+          <span class="order-id">${escapeHtml(order.order_id)}</span>
+          <span class="badge status-${escapeHtml(order.status)}">${escapeHtml(order.status)}</span>
+          ${dupBadge}
+          ${autoFillBadge}
+        </div>
+        <button type="button" class="history-pill-btn open-user-history" data-user-id="${escapeHtml(order.user_id)}">
+          Lịch sử (${cmtCount} cmt)
+        </button>
+      </div>
+
+      <div class="inspector-body">
+        <div class="inspector-customer-row">
+          ${renderUserIdentityHtml(order.user_id, order.user_name)}
+        </div>
+
+        ${renderSourceCommentsBox(order.source_comments, order.user_id, order.source_comment_ids)}
+        ${alertsHtml}
+
+        <div class="receipt-list">${receiptRows}</div>
+
+        <div class="inspector-contact-card">
+          <div><strong>SĐT:</strong> ${escapeHtml(order.sdt || "—")}</div>
+          <div><strong>Địa chỉ:</strong> ${escapeHtml(order.dia_chi || "—")}</div>
+        </div>
+
+        <details>
+          <summary class="hint-text" style="cursor:pointer;">Nhật ký đơn (${(order.history || []).length})</summary>
+          <ul class="history-list">${historyHtml}</ul>
+        </details>
+      </div>
+
+      <div class="inspector-footer">
+        <div class="total-row">
+          <span>Tạm tính ${order.price_complete === false ? '<span class="conf-text">(thiếu SKU)</span>' : ""}</span>
+          <span class="total-amount">${hasPrice ? formatVnd(estTotal) : "—"}</span>
+        </div>
+        ${footerActions}
+      </div>
+    `;
   }
 
   async function openUserHistoryDrawer(userId) {
@@ -664,6 +815,7 @@
   function closeUserHistoryDrawer() {
     state.activeHistoryUserId = null;
     $("#historyDrawerBackdrop").classList.add("hidden");
+    $("#historyDrawerBody").innerHTML = "";
   }
 
   function renderEvaluation() {
@@ -965,7 +1117,7 @@
     renderCatalog($("#catalogSearch") ? $("#catalogSearch").value : "");
   }
 
-  async function refreshOrdersAndFeed() {
+  async function refreshOrdersAndFeed(preferNextDraft = false) {
     const [ordersResp, feedResp] = await Promise.all([apiFetch("/api/orders"), apiFetch("/api/feed")]);
     state.orders = ordersResp.orders || [];
     state.pendingSessions = ordersResp.pending_sessions || [];
@@ -974,10 +1126,12 @@
     state.cursor = feedResp.cursor || 0;
     state.totalDemo = feedResp.total || 0;
 
+    ensureValidSelection(preferNextDraft);
     updateProgressUI();
     renderFeed();
     renderPending();
     renderOrders();
+    renderInspector();
 
     if (state.activeHistoryUserId && !$("#historyDrawerBackdrop").classList.contains("hidden")) {
       openUserHistoryDrawer(state.activeHistoryUserId);
@@ -1082,6 +1236,13 @@
 
   async function stepNextComment() {
     const res = await apiFetch("/api/stream/next", { method: "POST" });
+    if (res && !res.done && res.metadata) {
+      if (res.metadata.draft_order_id) {
+        state.selectedTarget = { type: "order", id: res.metadata.draft_order_id };
+      } else if (res.metadata.order_action === "NEEDS_INFO" && res.prediction) {
+        state.selectedTarget = { type: "pending", id: res.prediction.user_id };
+      }
+    }
     await refreshOrdersAndFeed();
     if (res.done) {
       stopAutoPlay();
@@ -1150,7 +1311,7 @@
     if (!userId || !content) return;
     if (userName) state.userNames[userId] = userName;
     try {
-      await apiFetch("/api/analyze", {
+      const res = await apiFetch("/api/analyze", {
         method: "POST",
         body: JSON.stringify({
           user_id: userId,
@@ -1159,6 +1320,11 @@
         }),
       });
       $("#inputContent").value = "";
+      if (res && res.metadata && res.metadata.draft_order_id) {
+        state.selectedTarget = { type: "order", id: res.metadata.draft_order_id };
+      } else if (res && res.metadata && res.metadata.order_action === "NEEDS_INFO") {
+        state.selectedTarget = { type: "pending", id: userId };
+      }
       await refreshOrdersAndFeed();
     } catch (err) {
       showToast(`Lỗi phân tích: ${err.message}`, "error");
@@ -1180,7 +1346,26 @@
   document.addEventListener("click", async (e) => {
     const histTrigger = e.target.closest(".open-user-history");
     if (histTrigger) {
+      e.stopPropagation();
       openUserHistoryDrawer(histTrigger.dataset.userId);
+      return;
+    }
+
+    const selectOrderCard = e.target.closest(".select-order-ticket");
+    if (selectOrderCard) {
+      state.selectedTarget = { type: "order", id: selectOrderCard.dataset.orderId };
+      renderOrders();
+      renderPending();
+      renderInspector();
+      return;
+    }
+
+    const selectPendingCard = e.target.closest(".select-pending-ticket");
+    if (selectPendingCard) {
+      state.selectedTarget = { type: "pending", id: selectPendingCard.dataset.userId };
+      renderOrders();
+      renderPending();
+      renderInspector();
       return;
     }
 
@@ -1227,7 +1412,7 @@
       try {
         await apiFetch(`/api/orders/${encodeURIComponent(orderId)}/confirm`, { method: "POST" });
         await refreshCatalog();
-        await refreshOrdersAndFeed();
+        await refreshOrdersAndFeed(true);
         showToast(`Đã xác nhận chốt đơn ${orderId} và cập nhật tồn kho.`, "success");
       } catch (err) {
         showToast(err.message, "error");
@@ -1240,7 +1425,7 @@
       const orderId = cancelBtn.dataset.orderId;
       try {
         await apiFetch(`/api/orders/${encodeURIComponent(orderId)}/cancel`, { method: "POST" });
-        await refreshOrdersAndFeed();
+        await refreshOrdersAndFeed(true);
         showToast(`Đã hủy đơn ${orderId} (CANCELLED).`, "info");
       } catch (err) {
         showToast(err.message, "error");
@@ -1294,6 +1479,9 @@
           body: JSON.stringify({ items, sdt, dia_chi, promote_if_complete: true }),
         });
         closeEditModal();
+        if (res.status === "PROMOTED" && res.order) {
+          state.selectedTarget = { type: "order", id: res.order.order_id };
+        }
         await refreshOrdersAndFeed();
         if (res.status === "PROMOTED" && res.order) {
           showToast(`Đã bổ sung đủ thông tin và tạo đơn ${res.order.order_id} (DRAFT).`, "success");

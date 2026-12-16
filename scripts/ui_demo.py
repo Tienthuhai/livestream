@@ -58,6 +58,8 @@ with sync_playwright() as p:
     kpi = lambda: {k: page.inner_text(f"#kpi{k}") for k in ("Pending", "Draft", "Confirmed", "Cancelled")}
     print("KPI before seller action:", kpi())
 
+    page.locator(".select-order-ticket").first.click()
+    page.wait_for_timeout(300)
     page.locator(".edit-order-btn").first.click()
     page.wait_for_selector("#editModalBackdrop", state="visible")
     qty = page.locator("#editItemsContainer input[type=number]").first
