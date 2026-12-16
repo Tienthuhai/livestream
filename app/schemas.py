@@ -59,6 +59,8 @@ class PipelineMetadata(BaseModel):
     raw_text: str
     normalized_text: str
     intent_confidence: float
+    user_name: str | None = None
+    comment_timestamp: str | None = None
     suggested_question: str | None = None
     order_action: OrderAction = "NO_ORDER"
     draft_order_id: str | None = None

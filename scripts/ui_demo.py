@@ -32,16 +32,28 @@ with sync_playwright() as p:
     shot(page, "02_streamed_10")
 
     page.fill("#inputUserId", "demo_cam")
+    page.fill("#inputUserName", "Nguyễn Thanh Thảo")
     page.fill("#inputContent", "lấy 1 áo thun màu cam size M, ship 12 Lê Lợi Q1 0900111222")
     page.click("#btnAnalyze")
     page.wait_for_timeout(1200)
     page.fill("#inputUserId", "demo_vay")
+    page.fill("#inputUserName", "Trần Mai Linh")
     page.fill("#inputContent", "cho e 1 váy đen")
     page.click("#btnAnalyze")
     page.wait_for_timeout(1200)
     feed = page.inner_text("#feedList")
     print("cam in feed:", "cam" in feed, "| follow-up question shown:", "shop xin thêm" in feed or "Dạ" in feed)
     shot(page, "03_manual_comments")
+
+    # Open customer history drawer for u03 (who has 2 comments + 1 draft order)
+    page.locator(".open-user-history[data-user-id='u03']").first.click()
+    page.wait_for_selector("#historyDrawerBackdrop", state="visible")
+    page.wait_for_timeout(600)
+    drawer_txt = page.inner_text("#userHistoryDrawer")
+    print("drawer shows u03 name & history:", "Lê Thu Hà" in drawer_txt and "c003" in drawer_txt and "c008" in drawer_txt)
+    shot(page, "03b_user_history_drawer")
+    page.click("#btnCloseDrawer")
+    page.wait_for_timeout(300)
 
     kpi = lambda: {k: page.inner_text(f"#kpi{k}") for k in ("Pending", "Draft", "Confirmed", "Cancelled")}
     print("KPI before seller action:", kpi())

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,7 @@ from app.schemas import AnalyzeResponse, EntitySpan, OrderAction, OrderItem, Pip
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DEMO_CSV_PATH = PROJECT_ROOT / "data" / "comments_demo.csv"
+DEFAULT_USERS_JSON_PATH = PROJECT_ROOT / "data" / "users_demo.json"
 
 OrderStatus = Literal["DRAFT", "CONFIRMED", "CANCELLED"]
 ORDER_RELEVANT_LABELS = {"SP", "MA", "MAU", "SIZE", "SL", "SDT", "DIA_CHI"}
@@ -41,14 +43,27 @@ class OrderHistoryEntry(BaseModel):
     detail: str
 
 
+class UserCommentSummary(BaseModel):
+    comment_id: str
+    user_id: str
+    user_name: str
+    timestamp: str
+    content: str
+    intent: str
+    order_action: str
+    draft_order_id: str | None = None
+
+
 class OrderRecord(BaseModel):
     order_id: str
     user_id: str
+    user_name: str = ""
     status: OrderStatus = "DRAFT"
     items: list[OrderItem] = Field(default_factory=list)
     sdt: str | None = None
     dia_chi: str | None = None
     source_comment_ids: list[str] = Field(default_factory=list)
+    source_comments: list[UserCommentSummary] = Field(default_factory=list)
     history: list[OrderHistoryEntry] = Field(default_factory=list)
     duplicate_warning: bool = False
     created_at: str
@@ -57,12 +72,14 @@ class OrderRecord(BaseModel):
 
 class PendingSession(BaseModel):
     user_id: str
+    user_name: str = ""
     items: list[OrderItem] = Field(default_factory=list)
     sdt: str | None = None
     dia_chi: str | None = None
     thieu: list[str] = Field(default_factory=list)
     suggested_question: str | None = None
     source_comment_ids: list[str] = Field(default_factory=list)
+    source_comments: list[UserCommentSummary] = Field(default_factory=list)
     updated_at: str
 
 
@@ -185,15 +202,20 @@ class OrderManager:
         self,
         pipeline: OrderExtractionPipeline | None = None,
         demo_csv_path: str | Path = DEFAULT_DEMO_CSV_PATH,
+        users_json_path: str | Path = DEFAULT_USERS_JSON_PATH,
     ):
         self.pipeline = pipeline if pipeline is not None else OrderExtractionPipeline()
         self.demo_csv_path = Path(demo_csv_path)
+        self.users_json_path = Path(users_json_path)
         self.demo_comments: list[dict[str, str]] = self._load_demo_csv(self.demo_csv_path)
+        self._default_user_names: dict[str, str] = self._load_user_names(self.users_json_path)
+        self.user_names: dict[str, str] = dict(self._default_user_names)
         self.cursor: int = 0
         self.orders: list[OrderRecord] = []
         self.orders_by_id: dict[str, OrderRecord] = {}
         self.pending_sessions: dict[str, PendingSession] = {}
         self.feed: list[AnalyzeResponse] = []
+        self.comments_by_id: dict[str, UserCommentSummary] = {}
         self._order_seq: int = 0
 
     @staticmethod
@@ -203,12 +225,36 @@ class OrderManager:
         with csv_path.open("r", encoding="utf-8") as f:
             return list(csv.DictReader(f))
 
+    @staticmethod
+    def _load_user_names(json_path: Path) -> dict[str, str]:
+        if not json_path.exists():
+            return {}
+        with json_path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+    def resolve_user_name(self, user_id: str, explicit_name: str | None = None) -> str:
+        if explicit_name and explicit_name.strip():
+            cleaned = to_nfc(explicit_name).strip()
+            self.user_names[user_id] = cleaned
+            return cleaned
+        if user_id in self.user_names:
+            return self.user_names[user_id]
+        fallback = f"Khách {user_id}"
+        self.user_names[user_id] = fallback
+        return fallback
+
+    def _build_source_comments(self, comment_ids: list[str]) -> list[UserCommentSummary]:
+        return [self.comments_by_id[cid] for cid in comment_ids if cid in self.comments_by_id]
+
     def reset(self) -> None:
         self.cursor = 0
         self.orders.clear()
         self.orders_by_id.clear()
         self.pending_sessions.clear()
         self.feed.clear()
+        self.comments_by_id.clear()
+        self.user_names = dict(self._default_user_names)
         self._order_seq = 0
 
     def _next_order_id(self) -> str:
@@ -281,11 +327,13 @@ class OrderManager:
         order = OrderRecord(
             order_id=order_id,
             user_id=user_id,
+            user_name=self.resolve_user_name(user_id),
             status="DRAFT",
             items=resolved_items,
             sdt=sdt,
             dia_chi=dia_chi,
             source_comment_ids=list(dict.fromkeys(source_comment_ids)),
+            source_comments=self._build_source_comments(list(dict.fromkeys(source_comment_ids))),
             history=[
                 OrderHistoryEntry(
                     timestamp=now,
@@ -455,7 +503,16 @@ class OrderManager:
         )
         return linked.items, linked.sdt, linked.dia_chi
 
-    def analyze_comment(self, comment_id: str, user_id: str, content: str) -> AnalyzeResponse:
+    def analyze_comment(
+        self,
+        comment_id: str,
+        user_id: str,
+        content: str,
+        user_name: str | None = None,
+        timestamp: str | None = None,
+    ) -> AnalyzeResponse:
+        resolved_name = self.resolve_user_name(user_id, user_name)
+        comment_ts = (timestamp or "").strip() or _utc_now_iso()
         res = self.pipeline.process_comment(comment_id=comment_id, user_id=user_id, text=content)
         pred = res.prediction
         meta = res.metadata
@@ -509,12 +566,14 @@ class OrderManager:
                 question = _build_suggested_question(thieu, merged_items)
                 self.pending_sessions[user_id] = PendingSession(
                     user_id=user_id,
+                    user_name=resolved_name,
                     items=merged_items,
                     sdt=merged_sdt,
                     dia_chi=merged_dc,
                     thieu=thieu,
                     suggested_question=question,
                     source_comment_ids=merged_sources,
+                    source_comments=self._build_source_comments(merged_sources),
                     updated_at=_utc_now_iso(),
                 )
                 order_action = "NEEDS_INFO"
@@ -548,12 +607,14 @@ class OrderManager:
                     question = _build_suggested_question(thieu, updated_items)
                     self.pending_sessions[user_id] = PendingSession(
                         user_id=user_id,
+                        user_name=resolved_name,
                         items=updated_items,
                         sdt=merged_sdt,
                         dia_chi=merged_dc,
                         thieu=thieu,
                         suggested_question=question,
                         source_comment_ids=merged_sources,
+                        source_comments=self._build_source_comments(merged_sources),
                         updated_at=_utc_now_iso(),
                     )
                     order_action = "NEEDS_INFO"
@@ -642,12 +703,34 @@ class OrderManager:
             draft_order_id = None
             suggested_question = None
 
+        summary = UserCommentSummary(
+            comment_id=comment_id,
+            user_id=user_id,
+            user_name=resolved_name,
+            timestamp=comment_ts,
+            content=raw_text,
+            intent=intent,
+            order_action=order_action,
+            draft_order_id=draft_order_id,
+        )
+        self.comments_by_id[comment_id] = summary
+        if user_id in self.pending_sessions:
+            sess = self.pending_sessions[user_id]
+            sess.user_name = resolved_name
+            sess.source_comments = self._build_source_comments(sess.source_comment_ids)
+        if draft_order_id and draft_order_id in self.orders_by_id:
+            ord_rec = self.orders_by_id[draft_order_id]
+            ord_rec.user_name = resolved_name
+            ord_rec.source_comments = self._build_source_comments(ord_rec.source_comment_ids)
+
         updated_response = AnalyzeResponse(
             prediction=pred,
             metadata=PipelineMetadata(
                 raw_text=meta.raw_text,
                 normalized_text=meta.normalized_text,
                 intent_confidence=meta.intent_confidence,
+                user_name=resolved_name,
+                comment_timestamp=comment_ts,
                 suggested_question=suggested_question,
                 order_action=order_action,
                 draft_order_id=draft_order_id,
@@ -656,6 +739,19 @@ class OrderManager:
         )
         self.feed.append(updated_response)
         return updated_response
+
+    def get_user_history(self, user_id: str) -> dict:
+        user_feed = [entry.model_dump() for entry in self.feed if entry.prediction.user_id == user_id]
+        user_orders = [o.model_dump() for o in self.orders if o.user_id == user_id]
+        pending = self.pending_sessions.get(user_id)
+        return {
+            "user_id": user_id,
+            "user_name": self.resolve_user_name(user_id),
+            "comment_count": len(user_feed),
+            "comments": user_feed,
+            "pending_session": pending.model_dump() if pending else None,
+            "orders": user_orders,
+        }
 
     def step_next(self) -> AnalyzeResponse | None:
         if self.cursor >= len(self.demo_comments):
@@ -666,6 +762,7 @@ class OrderManager:
             comment_id=row["comment_id"],
             user_id=row["user_id"],
             content=row["content"],
+            timestamp=row.get("timestamp"),
         )
 
     def run_remaining(self) -> list[AnalyzeResponse]:

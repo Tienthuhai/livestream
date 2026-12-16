@@ -1,6 +1,21 @@
 (() => {
   "use strict";
 
+  const AVATAR_COLORS = [
+    "#2563eb", "#059669", "#7c3aed", "#db2777", "#d97706",
+    "#0891b2", "#4f46e5", "#0d9488", "#e11d48", "#0284c7",
+  ];
+
+  const ACTION_LABELS = {
+    DRAFT_CREATED: "Tạo đơn nháp",
+    DRAFT_UPDATED: "Cập nhật đơn",
+    ORDER_CANCELLED: "Đã hủy",
+    NEEDS_INFO: "Chờ bổ sung",
+    NO_ORDER: "Không lên đơn",
+    NO_DRAFT_TO_MODIFY: "Không sửa được",
+    NO_DRAFT_TO_CANCEL: "Không hủy được",
+  };
+
   const state = {
     feed: [],
     orders: [],
@@ -10,9 +25,13 @@
     totalDemo: 0,
     catalog: [],
     catalogByMa: {},
+    userNames: {},
     evaluation: null,
     intentFilter: "ALL",
     orderFilter: "ALL",
+    showNer: true,
+    autoPlayTimer: null,
+    activeHistoryUserId: null,
   };
 
   // DOM helpers
@@ -39,13 +58,64 @@
     return (val * 100).toFixed(2) + "%";
   }
 
+  function formatShortTime(ts) {
+    if (!ts) return "";
+    const m = String(ts).match(/T(\d{2}:\d{2}:\d{2})/);
+    return m ? m[1] : String(ts).slice(0, 19);
+  }
+
+  function getAvatarColor(userId) {
+    let hash = 0;
+    const s = String(userId || "u");
+    for (let i = 0; i < s.length; i += 1) {
+      hash = (hash * 31 + s.charCodeAt(i)) >>> 0;
+    }
+    return AVATAR_COLORS[hash % AVATAR_COLORS.length];
+  }
+
+  function getInitials(name, userId) {
+    const clean = (name || "").trim();
+    if (!clean) return String(userId || "KH").slice(0, 2).toUpperCase();
+    const parts = clean.split(/\s+/).filter(Boolean);
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  }
+
+  function resolveUserName(userId, explicit) {
+    return explicit || state.userNames[userId] || `Khách ${userId}`;
+  }
+
+  function countUserComments(userId) {
+    let n = 0;
+    for (const entry of state.feed) {
+      if (entry.prediction && entry.prediction.user_id === userId) n += 1;
+    }
+    return n;
+  }
+
+  function renderUserIdentityHtml(userId, userName, size = "") {
+    const name = resolveUserName(userId, userName);
+    const initials = getInitials(name, userId);
+    const color = getAvatarColor(userId);
+    const cls = size ? `avatar-circle ${size}` : "avatar-circle";
+    return `
+      <button type="button" class="user-trigger open-user-history" data-user-id="${escapeHtml(userId)}" title="Xem lịch sử bình luận của ${escapeHtml(name)} (${escapeHtml(userId)})">
+        <span class="${cls}" style="background:${color}">${escapeHtml(initials)}</span>
+        <span class="user-identity">
+          <span class="user-name-text">${escapeHtml(name)}</span>
+          <span class="uid-pill">${escapeHtml(userId)}</span>
+        </span>
+      </button>
+    `;
+  }
+
   function showToast(msg, type = "info") {
     const container = $("#toastContainer");
     const el = document.createElement("div");
     el.className = `toast ${type}`;
     el.textContent = msg;
     container.appendChild(el);
-    setTimeout(() => el.remove(), 3800);
+    setTimeout(() => el.remove(), 3000);
   }
 
   async function apiFetch(url, options = {}) {
@@ -68,11 +138,11 @@
   }
 
   // Render NER highlighted text using exact Unicode codepoint offsets [start, end]
-  function renderHighlightedText(rawText, entities) {
-    const chars = Array.from(rawText || "");
-    if (!entities || entities.length === 0) {
+  function renderHighlightedText(rawText, entities, highlightEnabled = true) {
+    if (!highlightEnabled || !entities || entities.length === 0) {
       return escapeHtml(rawText);
     }
+    const chars = Array.from(rawText || "");
     const sorted = [...entities].sort((a, b) => a.start - b.start || a.end - b.end);
     let html = "";
     let pos = 0;
@@ -80,7 +150,7 @@
     for (const ent of sorted) {
       const start = Math.max(0, Math.min(chars.length, ent.start));
       const end = Math.max(start, Math.min(chars.length, ent.end));
-      if (start < pos) continue; // skip overlapping span if any
+      if (start < pos) continue;
       if (start > pos) {
         html += escapeHtml(chars.slice(pos, start).join(""));
       }
@@ -95,6 +165,18 @@
     return html;
   }
 
+  function stopAutoPlay() {
+    if (state.autoPlayTimer) {
+      clearInterval(state.autoPlayTimer);
+      state.autoPlayTimer = null;
+    }
+    const btn = $("#btnAutoPlay");
+    if (btn) {
+      btn.textContent = "▶ Tự động phát";
+      btn.classList.remove("is-playing");
+    }
+  }
+
   function updateProgressUI() {
     const total = state.totalDemo || 0;
     const cursor = state.cursor || 0;
@@ -105,6 +187,8 @@
     const finished = total > 0 && cursor >= total;
     $("#btnNextComment").disabled = finished;
     $("#btnRunAll").disabled = finished;
+    $("#btnAutoPlay").disabled = finished;
+    if (finished) stopAutoPlay();
   }
 
   function renderFeed() {
@@ -119,40 +203,47 @@
     if (filtered.length === 0) {
       container.innerHTML = `<div class="empty-state">${
         state.feed.length === 0
-          ? "Chưa có bình luận nào được xử lý. Nhấn <strong>Next Comment</strong> hoặc <strong>Run All Remaining</strong> để mô phỏng livestream."
-          : "Không có bình luận nào khớp bộ lọc intent đang chọn."
+          ? "Chưa có bình luận nào. Nhấn <strong>Next Comment</strong>, <strong>Tự động phát</strong> hoặc <strong>Chạy hết</strong> để mô phỏng livestream."
+          : "Không có bình luận nào khớp bộ lọc đang chọn."
       }</div>`;
       return;
     }
 
-    // Show newest comments at the top for live monitoring
     const itemsHtml = [...filtered]
       .reverse()
       .map((entry) => {
         const pred = entry.prediction;
         const meta = entry.metadata;
+        if (meta.user_name) state.userNames[pred.user_id] = meta.user_name;
+
         const confPct = Math.round((meta.intent_confidence || 0) * 100);
+        const cmtCount = countUserComments(pred.user_id);
+        const timeStr = formatShortTime(meta.comment_timestamp);
+        const actionLabel = ACTION_LABELS[meta.order_action] || meta.order_action;
+        const orderSuffix = meta.draft_order_id ? ` · ${meta.draft_order_id}` : "";
 
-        const itemChips = (pred.items || [])
-          .map((it) => {
-            const parts = [
-              `${it.so_luong}x`,
-              it.san_pham || "(chưa rõ SP)",
-              it.mau ? `màu ${it.mau}` : null,
-              it.size ? `size ${it.size}` : null,
-              it.ma ? `[${it.ma}]` : null,
-            ].filter(Boolean);
-            return `<span class="summary-chip">${escapeHtml(parts.join(" · "))}</span>`;
-          })
-          .join("");
+        const itemParts = (pred.items || []).map((it) => {
+          const segs = [
+            `${it.so_luong}x ${it.san_pham || "SP"}`,
+            it.mau || null,
+            it.size ? `sz ${it.size}` : null,
+            it.ma ? `[${it.ma}]` : null,
+          ].filter(Boolean);
+          return `<span class="extracted-pill">${escapeHtml(segs.join(" · "))}</span>`;
+        });
 
-        const contactChips = [
-          pred.sdt ? `<span class="summary-chip">SĐT: <strong>${escapeHtml(pred.sdt)}</strong></span>` : "",
-          pred.dia_chi ? `<span class="summary-chip">ĐC: <strong>${escapeHtml(pred.dia_chi)}</strong></span>` : "",
+        const extraParts = [
+          pred.sdt ? `<span class="extracted-pill">SĐT: <strong>${escapeHtml(pred.sdt)}</strong></span>` : "",
+          pred.dia_chi ? `<span class="extracted-pill">ĐC: <strong>${escapeHtml(pred.dia_chi)}</strong></span>` : "",
           pred.thieu && pred.thieu.length > 0
-            ? `<span class="summary-chip">Thiếu: <strong>${escapeHtml(pred.thieu.join(", "))}</strong></span>`
+            ? `<span class="extracted-pill">Thiếu: <strong>${escapeHtml(pred.thieu.join(", "))}</strong></span>`
             : "",
-        ].join("");
+        ].filter(Boolean);
+
+        const extractedHtml =
+          itemParts.length > 0 || extraParts.length > 0
+            ? `<div class="extracted-line">${itemParts.join("")}${extraParts.join("")}</div>`
+            : "";
 
         const followupHtml = meta.suggested_question
           ? `<div class="followup-box">
@@ -165,41 +256,37 @@
           ? `<div class="alert alert-warning">${escapeHtml(meta.warning)}</div>`
           : "";
 
-        const draftBadge = meta.draft_order_id
-          ? `<span class="cid-tag">${escapeHtml(meta.draft_order_id)}</span>`
-          : "";
-
         const specJson = JSON.stringify(pred, null, 2);
 
         return `
           <article class="feed-item">
             <div class="feed-item-top">
               <div class="feed-meta-left">
-                <span class="cid-tag">${escapeHtml(pred.comment_id)}</span>
-                <span class="uid-tag">@${escapeHtml(pred.user_id)}</span>
-                <span class="badge intent-${escapeHtml(pred.intent)}">${escapeHtml(pred.intent)}</span>
-                <span class="conf-text">${confPct}%</span>
+                ${renderUserIdentityHtml(pred.user_id, meta.user_name, "sm")}
+                <span class="cid-tag">#${escapeHtml(pred.comment_id)}</span>
+                ${timeStr ? `<span class="time-text">${escapeHtml(timeStr)}</span>` : ""}
               </div>
               <div class="feed-meta-right">
-                ${draftBadge}
-                <span class="badge action-${escapeHtml(meta.order_action)}">${escapeHtml(meta.order_action)}</span>
+                <span class="badge intent-${escapeHtml(pred.intent)}" title="Độ tin cậy ${confPct}%">${escapeHtml(pred.intent)} · ${confPct}%</span>
+                <span class="badge action-${escapeHtml(meta.order_action)}">${escapeHtml(actionLabel + orderSuffix)}</span>
               </div>
             </div>
 
-            <div class="ner-highlighted-text">${renderHighlightedText(meta.raw_text, pred.entities)}</div>
+            <div class="comment-bubble">${renderHighlightedText(meta.raw_text, pred.entities, state.showNer)}</div>
 
-            <div class="extracted-summary">
-              ${itemChips}
-              ${contactChips}
-            </div>
-
+            ${extractedHtml}
             ${followupHtml}
             ${warningHtml}
 
-            <details class="json-inspector">
-              <summary>Xem JSON chuẩn 8 trường (Spec Output)</summary>
-              <pre class="json-pre">${escapeHtml(specJson)}</pre>
-            </details>
+            <div class="feed-footer">
+              <details class="json-inspector">
+                <summary>Xem JSON chuẩn 8 trường</summary>
+                <pre class="json-pre">${escapeHtml(specJson)}</pre>
+              </details>
+              <button type="button" class="history-pill-btn open-user-history" data-user-id="${escapeHtml(pred.user_id)}">
+                Lịch sử (${cmtCount} cmt)
+              </button>
+            </div>
           </article>
         `;
       })
@@ -208,17 +295,47 @@
     container.innerHTML = itemsHtml;
   }
 
+  function renderSourceCommentsBox(comments, userId, fallbackIds = []) {
+    const cmtCount = countUserComments(userId);
+    const list = comments && comments.length > 0 ? comments : [];
+    const linesHtml =
+      list.length > 0
+        ? list
+            .map(
+              (c) => `
+              <div class="customer-comment-line">
+                <span class="customer-comment-meta">${escapeHtml(c.comment_id)}${c.timestamp ? ` · ${escapeHtml(formatShortTime(c.timestamp))}` : ""}</span>
+                <span>“${escapeHtml(c.content)}”</span>
+              </div>`
+            )
+            .join("")
+        : `<div class="customer-comment-line"><span class="customer-comment-meta">${escapeHtml(fallbackIds.join(", "))}</span></div>`;
+
+    return `
+      <div class="customer-comments-box">
+        <div class="customer-comments-title">
+          <span>Bình luận của khách (${list.length || fallbackIds.length})</span>
+          <button type="button" class="link-btn open-user-history" data-user-id="${escapeHtml(userId)}">
+            Xem tất cả (${cmtCount} cmt) &rarr;
+          </button>
+        </div>
+        ${linesHtml}
+      </div>
+    `;
+  }
+
   function renderPending() {
     const container = $("#pendingList");
     $("#pendingCount").textContent = String(state.pendingSessions.length);
 
     if (state.pendingSessions.length === 0) {
-      container.innerHTML = `<div class="empty-state compact">Không có phiên nào đang chờ khách bổ sung thông tin.</div>`;
+      container.innerHTML = `<div class="empty-state compact">Không có khách nào đang chờ bổ sung thông tin.</div>`;
       return;
     }
 
     container.innerHTML = state.pendingSessions
       .map((sess) => {
+        if (sess.user_name) state.userNames[sess.user_id] = sess.user_name;
         const itemsText =
           (sess.items || [])
             .map((it) => `${it.so_luong}x ${it.san_pham || "?"} (${it.mau || "?"}, ${it.size || "?"})${it.ma ? ` [${it.ma}]` : ""}`)
@@ -228,15 +345,18 @@
           <div class="pending-item">
             <div class="feed-item-top">
               <div class="feed-meta-left">
-                <span class="uid-tag">@${escapeHtml(sess.user_id)}</span>
+                ${renderUserIdentityHtml(sess.user_id, sess.user_name, "sm")}
                 <span class="badge badge-needs-info">NEEDS_INFO</span>
               </div>
-              <span class="conf-text">Comments: ${escapeHtml((sess.source_comment_ids || []).join(", "))}</span>
+              <button type="button" class="history-pill-btn open-user-history" data-user-id="${escapeHtml(sess.user_id)}">
+                Lịch sử (${countUserComments(sess.user_id)} cmt)
+              </button>
             </div>
-            <div class="extracted-summary">
-              <span class="summary-chip">${escapeHtml(itemsText)}</span>
-              ${sess.sdt ? `<span class="summary-chip">SĐT: ${escapeHtml(sess.sdt)}</span>` : ""}
-              ${sess.dia_chi ? `<span class="summary-chip">ĐC: ${escapeHtml(sess.dia_chi)}</span>` : ""}
+            ${renderSourceCommentsBox(sess.source_comments, sess.user_id, sess.source_comment_ids)}
+            <div class="extracted-line">
+              <span class="extracted-pill">${escapeHtml(itemsText)}</span>
+              ${sess.sdt ? `<span class="extracted-pill">SĐT: <strong>${escapeHtml(sess.sdt)}</strong></span>` : ""}
+              ${sess.dia_chi ? `<span class="extracted-pill">ĐC: <strong>${escapeHtml(sess.dia_chi)}</strong></span>` : ""}
             </div>
             <div class="hint-text">Còn thiếu: <strong>${escapeHtml((sess.thieu || []).join(", "))}</strong></div>
             ${
@@ -274,7 +394,6 @@
       return;
     }
 
-    // Show DRAFT orders first, then newest first
     const ordered = [...filtered].sort((a, b) => {
       if (a.status === "DRAFT" && b.status !== "DRAFT") return -1;
       if (a.status !== "DRAFT" && b.status === "DRAFT") return 1;
@@ -283,6 +402,7 @@
 
     container.innerHTML = ordered
       .map((order) => {
+        if (order.user_name) state.userNames[order.user_id] = order.user_name;
         let estTotal = 0;
         let hasPrice = false;
         const rowsHtml = (order.items || [])
@@ -310,7 +430,7 @@
 
         const dupBadge =
           order.duplicate_warning && order.status !== "CANCELLED"
-            ? `<span class="badge badge-duplicate">DUPLICATE</span>`
+            ? `<span class="badge badge-duplicate">TRÙNG ĐƠN</span>`
             : "";
 
         const historyHtml = (order.history || [])
@@ -336,13 +456,15 @@
           <article class="order-card is-${escapeHtml(order.status.toLowerCase())}">
             <div class="order-header">
               <div class="feed-meta-left">
+                ${renderUserIdentityHtml(order.user_id, order.user_name, "sm")}
                 <span class="order-id">${escapeHtml(order.order_id)}</span>
-                <span class="uid-tag">@${escapeHtml(order.user_id)}</span>
                 <span class="badge status-${escapeHtml(order.status)}">${escapeHtml(order.status)}</span>
                 ${dupBadge}
               </div>
               <span class="conf-text">${hasPrice ? `Tạm tính: <strong>${formatVnd(estTotal)}</strong>` : ""}</span>
             </div>
+
+            ${renderSourceCommentsBox(order.source_comments, order.user_id, order.source_comment_ids)}
 
             <table class="order-items-table">
               <thead>
@@ -361,12 +483,11 @@
             <div class="order-contact">
               <span><strong>SĐT:</strong> ${escapeHtml(order.sdt || "—")}</span>
               <span><strong>Địa chỉ:</strong> ${escapeHtml(order.dia_chi || "—")}</span>
-              <span><strong>Nguồn:</strong> ${escapeHtml((order.source_comment_ids || []).join(", "))}</span>
             </div>
 
             <div class="order-actions">
               <details>
-                <summary class="hint-text" style="cursor:pointer;">Lịch sử (${(order.history || []).length})</summary>
+                <summary class="hint-text" style="cursor:pointer;">Nhật ký đơn (${(order.history || []).length})</summary>
                 <ul class="history-list">${historyHtml}</ul>
               </details>
               ${actionsHtml}
@@ -375,6 +496,115 @@
         `;
       })
       .join("");
+  }
+
+  async function openUserHistoryDrawer(userId) {
+    if (!userId) return;
+    state.activeHistoryUserId = userId;
+    const backdrop = $("#historyDrawerBackdrop");
+    const body = $("#historyDrawerBody");
+    backdrop.classList.remove("hidden");
+    body.innerHTML = `<div class="empty-state compact">Đang tải lịch sử bình luận của ${escapeHtml(userId)}...</div>`;
+
+    try {
+      const data = await apiFetch(`/api/users/${encodeURIComponent(userId)}/history`);
+      const name = data.user_name || resolveUserName(userId);
+      state.userNames[userId] = name;
+
+      const avatar = $("#drawerAvatar");
+      avatar.textContent = getInitials(name, userId);
+      avatar.style.background = getAvatarColor(userId);
+      $("#historyDrawerTitle").textContent = name;
+      $("#historyDrawerSub").textContent = `ID: ${userId} · ${data.comment_count} bình luận · ${(data.orders || []).length} đơn hàng`;
+
+      const timelineHtml =
+        (data.comments || []).length > 0
+          ? data.comments
+              .map((entry) => {
+                const pred = entry.prediction;
+                const meta = entry.metadata;
+                const ts = formatShortTime(meta.comment_timestamp);
+                const actionLabel = ACTION_LABELS[meta.order_action] || meta.order_action;
+                const orderTag = meta.draft_order_id ? ` · ${meta.draft_order_id}` : "";
+                return `
+                  <div class="timeline-item">
+                    <div class="timeline-top">
+                      <div class="feed-meta-left">
+                        <span class="cid-tag">#${escapeHtml(pred.comment_id)}</span>
+                        ${ts ? `<span class="time-text">${escapeHtml(ts)}</span>` : ""}
+                      </div>
+                      <div class="feed-meta-right">
+                        <span class="badge intent-${escapeHtml(pred.intent)}">${escapeHtml(pred.intent)}</span>
+                        <span class="badge action-${escapeHtml(meta.order_action)}">${escapeHtml(actionLabel + orderTag)}</span>
+                      </div>
+                    </div>
+                    <div class="timeline-content">${renderHighlightedText(meta.raw_text, pred.entities, state.showNer)}</div>
+                  </div>
+                `;
+              })
+              .join("")
+          : `<div class="empty-state compact">Khách này chưa có bình luận nào trong phiên hiện tại.</div>`;
+
+      const ordersHtml =
+        (data.orders || []).length > 0
+          ? data.orders
+              .map((ord) => {
+                const itemsStr = (ord.items || [])
+                  .map((it) => `${it.so_luong}x ${it.san_pham || "SP"} (${it.mau || "?"}, ${it.size || "?"})${it.ma ? ` [${it.ma}]` : ""}`)
+                  .join(", ");
+                const quickConfirm =
+                  ord.status === "DRAFT"
+                    ? `<div class="btn-group" style="margin-top:8px;">
+                        <button type="button" class="btn btn-outline btn-sm edit-order-btn" data-order-id="${escapeHtml(ord.order_id)}">Sửa đơn</button>
+                        <button type="button" class="btn btn-success btn-sm confirm-order-btn" data-order-id="${escapeHtml(ord.order_id)}">Xác nhận chốt đơn</button>
+                      </div>`
+                    : "";
+                return `
+                  <div class="order-card is-${escapeHtml(ord.status.toLowerCase())}">
+                    <div class="order-header" style="margin-bottom:6px;">
+                      <span class="order-id">${escapeHtml(ord.order_id)}</span>
+                      <span class="badge status-${escapeHtml(ord.status)}">${escapeHtml(ord.status)}</span>
+                    </div>
+                    <div style="font-size:12.5px;margin-bottom:4px;">${escapeHtml(itemsStr)}</div>
+                    <div class="hint-text">SĐT: ${escapeHtml(ord.sdt || "—")} · ĐC: ${escapeHtml(ord.dia_chi || "—")}</div>
+                    ${quickConfirm}
+                  </div>
+                `;
+              })
+              .join("")
+          : `<div class="empty-state compact">Chưa có đơn hàng nào của khách này.</div>`;
+
+      const pendingHtml = data.pending_session
+        ? `
+          <div>
+            <h4 class="drawer-section-title">Phiên đang chờ bổ sung</h4>
+            <div class="pending-item">
+              <div class="hint-text" style="margin-bottom:4px;">Còn thiếu: <strong>${escapeHtml((data.pending_session.thieu || []).join(", "))}</strong></div>
+              ${data.pending_session.suggested_question ? `<div style="font-size:12.5px;">${escapeHtml(data.pending_session.suggested_question)}</div>` : ""}
+            </div>
+          </div>
+        `
+        : "";
+
+      body.innerHTML = `
+        <div>
+          <h4 class="drawer-section-title">Lịch sử bình luận (${data.comment_count})</h4>
+          <div class="timeline">${timelineHtml}</div>
+        </div>
+        ${pendingHtml}
+        <div>
+          <h4 class="drawer-section-title">Đơn hàng liên quan (${(data.orders || []).length})</h4>
+          <div class="orders-list" style="max-height:none;">${ordersHtml}</div>
+        </div>
+      `;
+    } catch (err) {
+      body.innerHTML = `<div class="alert alert-warning">Không tải được lịch sử: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function closeUserHistoryDrawer() {
+    state.activeHistoryUserId = null;
+    $("#historyDrawerBackdrop").classList.add("hidden");
   }
 
   function renderEvaluation() {
@@ -587,8 +817,9 @@
   function openEditModal(orderId) {
     const order = state.orders.find((o) => o.order_id === orderId);
     if (!order) return;
+    const uname = resolveUserName(order.user_id, order.user_name);
     $("#editOrderId").value = order.order_id;
-    $("#editModalTitle").textContent = `Chỉnh sửa đơn ${order.order_id} (@${order.user_id})`;
+    $("#editModalTitle").textContent = `Chỉnh sửa đơn ${order.order_id} — ${uname} (${order.user_id})`;
     $("#editSdt").value = order.sdt || "";
     $("#editDiaChi").value = order.dia_chi || "";
     $("#editModalError").classList.add("hidden");
@@ -618,18 +849,26 @@
     renderFeed();
     renderPending();
     renderOrders();
+
+    if (state.activeHistoryUserId && !$("#historyDrawerBackdrop").classList.contains("hidden")) {
+      openUserHistoryDrawer(state.activeHistoryUserId);
+    }
   }
 
   async function init() {
     try {
-      const [catResp, evalResp] = await Promise.all([
+      const [catResp, demoResp, evalResp] = await Promise.all([
         apiFetch("/api/catalog"),
+        apiFetch("/api/comments/demo").catch(() => null),
         apiFetch("/api/evaluation").catch(() => null),
       ]);
       state.catalog = catResp.items || [];
       state.catalogByMa = {};
       for (const it of state.catalog) {
         state.catalogByMa[it.ma] = it;
+      }
+      if (demoResp && demoResp.user_names) {
+        state.userNames = { ...demoResp.user_names };
       }
       state.evaluation = evalResp;
       renderCatalog();
@@ -651,6 +890,23 @@
     });
   });
 
+  $("#btnTogglePresets").addEventListener("click", () => {
+    $("#presetRow").classList.toggle("hidden");
+  });
+
+  $("#toggleNerHighlight").addEventListener("change", (e) => {
+    state.showNer = Boolean(e.target.checked);
+    $("#nerLegend").classList.toggle("hidden", !state.showNer);
+    renderFeed();
+  });
+
+  $("#inputUserId").addEventListener("input", (e) => {
+    const uid = e.target.value.trim();
+    if (uid && state.userNames[uid]) {
+      $("#inputUserName").value = state.userNames[uid];
+    }
+  });
+
   $("#feedFilters").addEventListener("click", (e) => {
     const btn = e.target.closest(".filter-pill");
     if (!btn) return;
@@ -669,19 +925,63 @@
     renderOrders();
   });
 
+  $$(".kpi-box[data-kpi-status]").forEach((box) => {
+    box.addEventListener("click", () => {
+      const targetStatus = box.dataset.kpiStatus;
+      state.orderFilter = state.orderFilter === targetStatus ? "ALL" : targetStatus;
+      $$("#orderFilters .filter-pill").forEach((b) => {
+        b.classList.toggle("active", b.dataset.status === state.orderFilter);
+      });
+      renderOrders();
+    });
+  });
+
+  $$(".kpi-box[data-kpi-filter='PENDING']").forEach((box) => {
+    box.addEventListener("click", () => {
+      $("#pendingSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  });
+
+  async function stepNextComment() {
+    const res = await apiFetch("/api/stream/next", { method: "POST" });
+    await refreshOrdersAndFeed();
+    if (res.done) {
+      stopAutoPlay();
+      showToast("Đã xử lý hết danh sách bình luận demo.", "info");
+    }
+    return res;
+  }
+
   $("#btnNextComment").addEventListener("click", async () => {
     try {
-      const res = await apiFetch("/api/stream/next", { method: "POST" });
-      await refreshOrdersAndFeed();
-      if (res.done) {
-        showToast("Đã xử lý hết danh sách bình luận demo.", "info");
-      }
+      await stepNextComment();
     } catch (err) {
       showToast(err.message, "error");
     }
   });
 
+  $("#btnAutoPlay").addEventListener("click", () => {
+    if (state.autoPlayTimer) {
+      stopAutoPlay();
+      return;
+    }
+    const btn = $("#btnAutoPlay");
+    btn.textContent = "⏸ Tạm dừng";
+    btn.classList.add("is-playing");
+    stepNextComment().catch((err) => {
+      stopAutoPlay();
+      showToast(err.message, "error");
+    });
+    state.autoPlayTimer = setInterval(() => {
+      stepNextComment().catch((err) => {
+        stopAutoPlay();
+        showToast(err.message, "error");
+      });
+    }, 850);
+  });
+
   $("#btnRunAll").addEventListener("click", async () => {
+    stopAutoPlay();
     try {
       const res = await apiFetch("/api/stream/run", { method: "POST" });
       await refreshOrdersAndFeed();
@@ -692,6 +992,8 @@
   });
 
   $("#btnResetStream").addEventListener("click", async () => {
+    stopAutoPlay();
+    closeUserHistoryDrawer();
     try {
       await apiFetch("/api/stream/reset", { method: "POST" });
       await refreshOrdersAndFeed();
@@ -704,12 +1006,18 @@
   $("#analyzeForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const userId = $("#inputUserId").value.trim();
+    const userName = $("#inputUserName").value.trim();
     const content = $("#inputContent").value.trim();
     if (!userId || !content) return;
+    if (userName) state.userNames[userId] = userName;
     try {
       await apiFetch("/api/analyze", {
         method: "POST",
-        body: JSON.stringify({ user_id: userId, content }),
+        body: JSON.stringify({
+          user_id: userId,
+          user_name: userName || null,
+          content,
+        }),
       });
       $("#inputContent").value = "";
       await refreshOrdersAndFeed();
@@ -720,14 +1028,23 @@
 
   $$(".preset-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
-      $("#inputUserId").value = chip.dataset.user || "u_demo";
+      const uid = chip.dataset.user || "u_demo";
+      const uname = chip.dataset.name || resolveUserName(uid);
+      $("#inputUserId").value = uid;
+      $("#inputUserName").value = uname;
       $("#inputContent").value = chip.dataset.text || "";
       $("#inputContent").focus();
     });
   });
 
-  // Delegated click handlers for copy, edit, confirm, cancel
+  // Delegated click handlers
   document.addEventListener("click", async (e) => {
+    const histTrigger = e.target.closest(".open-user-history");
+    if (histTrigger) {
+      openUserHistoryDrawer(histTrigger.dataset.userId);
+      return;
+    }
+
     const copyBtn = e.target.closest(".copy-reply-btn");
     if (copyBtn) {
       const txt = copyBtn.dataset.reply || "";
@@ -772,9 +1089,25 @@
     }
   });
 
-  // Modal events
+  // Drawer & Modal events
+  $("#btnCloseDrawer").addEventListener("click", closeUserHistoryDrawer);
+  $("#historyDrawerBackdrop").addEventListener("click", (e) => {
+    if (e.target === $("#historyDrawerBackdrop")) closeUserHistoryDrawer();
+  });
+
   $("#btnCloseModal").addEventListener("click", closeEditModal);
   $("#btnCancelModal").addEventListener("click", closeEditModal);
+  $("#editModalBackdrop").addEventListener("click", (e) => {
+    if (e.target === $("#editModalBackdrop")) closeEditModal();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeEditModal();
+      closeUserHistoryDrawer();
+    }
+  });
+
   $("#btnAddItemRow").addEventListener("click", () => {
     $("#editItemsContainer").appendChild(createEditItemRow({ so_luong: 1 }));
   });

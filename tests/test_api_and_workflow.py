@@ -311,3 +311,41 @@ def test_live_uvicorn_http_smoke() -> None:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+def test_user_name_and_comment_history_endpoint(client: TestClient) -> None:
+    # Demo CSV user u03 resolves synthetic display name and timestamp
+    for _ in range(8):
+        client.post("/api/stream/next")
+    hist_u03 = client.get("/api/users/u03/history")
+    assert hist_u03.status_code == 200
+    h3 = hist_u03.json()
+    assert h3["user_id"] == "u03"
+    assert h3["user_name"] == "Lê Thu Hà"
+    assert h3["comment_count"] == 2
+    assert len(h3["orders"]) == 1
+    assert len(h3["orders"][0]["source_comments"]) == 2
+    assert "c003" in [c["comment_id"] for c in h3["orders"][0]["source_comments"]]
+
+    # Custom live commenter preserves explicit user_name across comments & orders
+    r1 = client.post(
+        "/api/analyze",
+        json={"user_id": "u_custom", "user_name": "Phạm Thu Trang", "content": "áo thun giá bn shop?"},
+    )
+    assert r1.status_code == 200
+    assert r1.json()["metadata"]["user_name"] == "Phạm Thu Trang"
+
+    r2 = client.post(
+        "/api/analyze",
+        json={"user_id": "u_custom", "content": "lấy 1 áo thun đen size M, 15 Lê Lợi Q1 0900123456"},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["metadata"]["user_name"] == "Phạm Thu Trang"
+
+    hist_custom = client.get("/api/users/u_custom/history").json()
+    assert hist_custom["user_name"] == "Phạm Thu Trang"
+    assert hist_custom["comment_count"] == 2
+    assert len(hist_custom["orders"]) == 1
+    assert hist_custom["orders"][0]["user_name"] == "Phạm Thu Trang"
+    assert len(hist_custom["orders"][0]["source_comments"]) == 1
+

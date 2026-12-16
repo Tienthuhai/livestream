@@ -25,6 +25,7 @@ router = APIRouter(prefix="/api")
 class AnalyzeRequest(BaseModel):
     comment_id: str | None = None
     user_id: str = Field(..., min_length=1)
+    user_name: str | None = None
     content: str = Field(..., min_length=1)
 
 
@@ -63,6 +64,7 @@ def get_demo_comments(request: Request) -> dict:
     mgr = _get_manager(request)
     return {
         "comments": mgr.demo_comments,
+        "user_names": mgr.user_names,
         "cursor": mgr.cursor,
         "total": len(mgr.demo_comments),
     }
@@ -131,7 +133,14 @@ def analyze_single_comment(payload: AnalyzeRequest, request: Request) -> Analyze
         comment_id=comment_id,
         user_id=payload.user_id.strip(),
         content=payload.content,
+        user_name=payload.user_name,
     )
+
+
+@router.get("/users/{user_id}/history")
+def get_user_history(user_id: str, request: Request) -> dict:
+    mgr = _get_manager(request)
+    return mgr.get_user_history(user_id.strip())
 
 
 @router.get("/orders")
