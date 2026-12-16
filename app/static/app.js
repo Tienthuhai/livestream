@@ -1125,6 +1125,9 @@
     state.feed = feedResp.feed || [];
     state.cursor = feedResp.cursor || 0;
     state.totalDemo = feedResp.total || 0;
+    if (feedResp.dataset && $("#streamDatasetSelect")) {
+      $("#streamDatasetSelect").value = feedResp.dataset;
+    }
 
     ensureValidSelection(preferNextDraft);
     updateProgressUI();
@@ -1298,6 +1301,24 @@
       await refreshCatalog();
       await refreshOrdersAndFeed();
       showToast("Đã reset toàn bộ livestream, tồn kho & đơn hàng.", "info");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+
+  $("#streamDatasetSelect").addEventListener("change", async (e) => {
+    stopAutoPlay();
+    closeUserHistoryDrawer();
+    const dataset = e.target.value;
+    try {
+      const res = await apiFetch("/api/stream/dataset", {
+        method: "POST",
+        body: JSON.stringify({ dataset }),
+      });
+      state.selectedTarget = null;
+      await refreshCatalog();
+      await refreshOrdersAndFeed(true);
+      showToast(`Đã nạp kịch bản (${res.total} bình luận).`, "info");
     } catch (err) {
       showToast(err.message, "error");
     }

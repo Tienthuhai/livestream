@@ -50,6 +50,10 @@ class PendingPatchRequest(BaseModel):
     promote_if_complete: bool = True
 
 
+class StreamDatasetRequest(BaseModel):
+    dataset: str = Field(..., min_length=1)
+
+
 def _get_manager(request: Request) -> OrderManager:
     return request.app.state.order_manager
 
@@ -70,6 +74,7 @@ def get_catalog(request: Request) -> dict:
 def get_demo_comments(request: Request) -> dict:
     mgr = _get_manager(request)
     return {
+        "dataset": mgr.active_dataset,
         "comments": mgr.demo_comments,
         "user_names": mgr.user_names,
         "cursor": mgr.cursor,
@@ -81,6 +86,7 @@ def get_demo_comments(request: Request) -> dict:
 def get_feed(request: Request) -> dict:
     mgr = _get_manager(request)
     return {
+        "dataset": mgr.active_dataset,
         "feed": [item.model_dump() for item in mgr.feed],
         "cursor": mgr.cursor,
         "total": len(mgr.demo_comments),
@@ -127,9 +133,19 @@ def stream_reset(request: Request) -> dict:
     mgr.reset()
     return {
         "status": "reset",
+        "dataset": mgr.active_dataset,
         "cursor": mgr.cursor,
         "total": len(mgr.demo_comments),
     }
+
+
+@router.post("/stream/dataset")
+def switch_stream_dataset(payload: StreamDatasetRequest, request: Request) -> dict:
+    mgr = _get_manager(request)
+    try:
+        return mgr.switch_demo_dataset(payload.dataset)
+    except OrderValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/analyze", response_model=AnalyzeResponse)

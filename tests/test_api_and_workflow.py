@@ -443,3 +443,65 @@ def test_stock_catalog_warnings_contact_reuse_multi_draft_and_pending_edit(clien
     assert prom.json()["order"]["items"][0]["ma"] == "VD01"
 
 
+def test_add_items_variants_quantity_confirmed_and_dataset(client: TestClient) -> None:
+    # 1. Same product, different color/size ("bổ sung thêm") appends new line item instead of overwriting
+    o1 = client.post(
+        "/api/analyze",
+        json={"user_id": "u_add1", "content": "chốt 1 mã AT01 đen size M, 15 Lê Lợi Q1 0900111222"},
+    ).json()["metadata"]["draft_order_id"]
+    r_diff = client.post(
+        "/api/analyze",
+        json={"user_id": "u_add1", "content": "bổ sung thêm 1 áo thun trắng size L nha shop"},
+    ).json()
+    assert r_diff["metadata"]["order_action"] == "DRAFT_UPDATED"
+    assert r_diff["metadata"]["draft_order_id"] == o1
+    ord1 = next(o for o in client.get("/api/orders").json()["orders"] if o["order_id"] == o1)
+    assert [(it["ma"], it["so_luong"]) for it in ord1["items"]] == [("AT01", 1), ("AT04", 1)]
+
+    # 2. Same variant ("lấy thêm 1 mã AT01 đen size M nữa") increments quantity 1 -> 2
+    r_same = client.post(
+        "/api/analyze",
+        json={"user_id": "u_add1", "content": "cho e lấy thêm 1 mã AT01 đen size M nữa"},
+    ).json()
+    assert r_same["metadata"]["order_action"] == "DRAFT_UPDATED"
+    ord1_after = next(o for o in client.get("/api/orders").json()["orders"] if o["order_id"] == o1)
+    assert [(it["ma"], it["so_luong"]) for it in ord1_after["items"]] == [("AT01", 2), ("AT04", 1)]
+
+    # 3. Adding items after CONFIRMED creates a new DRAFT (auto-filling contact) with clear warning
+    assert client.post(f"/api/orders/{o1}/confirm").status_code == 200
+    r_after_conf = client.post(
+        "/api/analyze",
+        json={"user_id": "u_add1", "content": "lấy thêm 1 mũ lưỡi trai be freesize giúp e"},
+    ).json()
+    o2 = r_after_conf["metadata"]["draft_order_id"]
+    assert o2 and o2 != o1
+    assert "CONFIRMED" in (r_after_conf["metadata"]["warning"] or "")
+    ord2 = next(o for o in client.get("/api/orders").json()["orders"] if o["order_id"] == o2)
+    assert ord2["status"] == "DRAFT"
+    assert ord2["auto_filled_contact"] is True
+    assert ord2["sdt"] == "0900111222"
+
+    # 4. Switch to add_items demo dataset (12 comments) and run end-to-end
+    sw = client.post("/api/stream/dataset", json={"dataset": "add_items"})
+    assert sw.status_code == 200
+    assert sw.json()["total"] == 12
+    run_r = client.post("/api/stream/run")
+    assert run_r.status_code == 200
+    assert run_r.json()["processed"] == 12
+
+    state_end = client.get("/api/orders").json()
+    assert state_end["pending_sessions"] == []
+    by_user = {o["user_id"]: o for o in state_end["orders"]}
+    assert [it["ma"] for it in by_user["u01"]["items"]] == ["AT01", "MU01", "TX01"]
+    assert [(it["ma"], it["so_luong"]) for it in by_user["u03"]["items"]] == [("AT01", 1), ("AT04", 1)]
+    assert [(it["ma"], it["so_luong"]) for it in by_user["u06"]["items"]] == [("AT01", 2)]
+    assert [it["ma"] for it in by_user["u11"]["items"]] == ["VD01", "TX02"]
+    assert [it["ma"] for it in by_user["u17"]["items"]] == ["SM01", "CV01", "K08"]
+
+    # Switch back to default dataset cleanly
+    sw_def = client.post("/api/stream/dataset", json={"dataset": "default"})
+    assert sw_def.status_code == 200
+    assert sw_def.json()["total"] == 50
+
+
+

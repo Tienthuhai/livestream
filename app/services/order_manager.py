@@ -55,8 +55,15 @@ class UserCommentSummary(BaseModel):
 
 
 VN_PHONE_RE = re.compile(r"^0\d{9,10}$")
+ADD_ITEMS_DEMO_CSV_PATH = PROJECT_ROOT / "data" / "comments_add_items_demo.csv"
 ADDITIVE_ORDER_RE = re.compile(
-    r"\b(?:lấy\s+thêm|lay\s+them|đặt\s+thêm|dat\s+them|mua\s+thêm|mua\s+them|gom\s+đơn|gom\s+don|gộp\s+đơn|gop\s+don|thêm|them)\b",
+    r"\b(?:bổ\s+sung|bo\s+sung|lấy\s+thêm|lay\s+them|đặt\s+thêm|dat\s+them|mua\s+thêm|mua\s+them|"
+    r"gộp\s+thêm|gop\s+them|gom\s+đơn|gom\s+don|gộp\s+đơn|gop\s+don|lấy\s+nữa|lay\s+nua|"
+    r"đặt\s+nữa|dat\s+nua|kèm\s+theo|kem\s+theo|kèm\s+\d+|thêm|them)\b",
+    re.IGNORECASE,
+)
+EDIT_NEGATION_RE = re.compile(
+    r"\b(?:không|khong|đừng|dung|bỏ|bo|nhầm|nham|thôi|thoi|trừ|tru|đổi|doi|sửa|sua|chuyển|chuyen|sang|qua|thay|thành|thanh)\b",
     re.IGNORECASE,
 )
 
@@ -239,6 +246,7 @@ class OrderManager:
         self.pipeline = pipeline if pipeline is not None else OrderExtractionPipeline()
         self.demo_csv_path = Path(demo_csv_path)
         self.users_json_path = Path(users_json_path)
+        self.active_dataset: str = "default"
         self.demo_comments: list[dict[str, str]] = self._load_demo_csv(self.demo_csv_path)
         self._default_user_names: dict[str, str] = self._load_user_names(self.users_json_path)
         self.user_names: dict[str, str] = dict(self._default_user_names)
@@ -254,6 +262,19 @@ class OrderManager:
 
     def _initial_stock_map(self) -> dict[str, int]:
         return {ma: it.ton_kho for ma, it in self.pipeline.catalog.by_ma.items()}
+
+    def switch_demo_dataset(self, dataset: str) -> dict:
+        dataset_key = dataset.strip().lower()
+        if dataset_key == "default":
+            path = self.demo_csv_path
+        elif dataset_key == "add_items":
+            path = ADD_ITEMS_DEMO_CSV_PATH
+        else:
+            raise OrderValidationError(f"Unknown demo dataset '{dataset}'. Expected 'default' or 'add_items'.")
+        self.active_dataset = dataset_key
+        self.demo_comments = self._load_demo_csv(path)
+        self.reset()
+        return {"dataset": self.active_dataset, "cursor": self.cursor, "total": len(self.demo_comments)}
 
     def list_catalog_items(self) -> list[dict]:
         return [
@@ -573,14 +594,91 @@ class OrderManager:
         warning = " | ".join(warnings) if warnings else None
         return order, warning
 
+    def _same_variant(self, ex: OrderItem, inc: OrderItem) -> bool:
+        if ex.ma and inc.ma:
+            return ex.ma == inc.ma
+        if ex.ma or inc.ma:
+            return False
+        if not _products_compatible(ex.san_pham, inc.san_pham):
+            return False
+        return _norm_text(ex.mau) == _norm_text(inc.mau) and _norm_text(ex.size) == _norm_text(inc.size)
+
     def _merge_items_into_list(
         self,
         existing_items: list[OrderItem],
         incoming_items: list[OrderItem],
         has_sl_entity: bool,
+        additive_mode: bool = False,
     ) -> list[OrderItem]:
         merged = [it.model_copy(deep=True) for it in existing_items]
         for inc in incoming_items:
+            inc_resolved = self._resolve_item(inc, explicit_ma=inc.ma)
+            if additive_mode:
+                if inc.san_pham is None and inc.ma is None:
+                    # Attribute-only fragment -> fill incomplete item if any
+                    target_idx = next(
+                        (i for i, ex in enumerate(merged) if (inc.mau and ex.mau is None) or (inc.size and ex.size is None)),
+                        None,
+                    )
+                    if target_idx is not None:
+                        ex = merged[target_idx]
+                        merged[target_idx] = self._resolve_item(
+                            OrderItem(
+                                san_pham=ex.san_pham,
+                                ma=None,
+                                mau=inc.mau if inc.mau is not None else ex.mau,
+                                size=inc.size if inc.size is not None else ex.size,
+                                so_luong=ex.so_luong,
+                            ),
+                            explicit_ma=None,
+                        )
+                    continue
+
+                # 1. Exact same variant -> increment quantity
+                same_idx = next((i for i, ex in enumerate(merged) if self._same_variant(ex, inc_resolved)), None)
+                if same_idx is not None:
+                    ex = merged[same_idx]
+                    add_qty = inc_resolved.so_luong if has_sl_entity else 1
+                    merged[same_idx] = self._resolve_item(
+                        OrderItem(
+                            san_pham=_merge_product_name(ex.san_pham, inc_resolved.san_pham),
+                            ma=ex.ma or inc_resolved.ma,
+                            mau=ex.mau,
+                            size=ex.size,
+                            so_luong=ex.so_luong + add_qty,
+                        ),
+                        explicit_ma=ex.ma or inc_resolved.ma,
+                    )
+                    continue
+
+                # 2. Incomplete item of same product missing color/size -> complete it
+                inc_idx = next(
+                    (
+                        i
+                        for i, ex in enumerate(merged)
+                        if _products_compatible(ex.san_pham, inc_resolved.san_pham)
+                        and (ex.mau is None or ex.size is None)
+                    ),
+                    None,
+                )
+                if inc_idx is not None:
+                    ex = merged[inc_idx]
+                    merged[inc_idx] = self._resolve_item(
+                        OrderItem(
+                            san_pham=_merge_product_name(ex.san_pham, inc_resolved.san_pham),
+                            ma=inc.ma,
+                            mau=inc_resolved.mau if inc_resolved.mau is not None else ex.mau,
+                            size=inc_resolved.size if inc_resolved.size is not None else ex.size,
+                            so_luong=inc_resolved.so_luong if has_sl_entity else ex.so_luong,
+                        ),
+                        explicit_ma=inc.ma,
+                    )
+                    continue
+
+                # 3. Different product OR different color/size/SKU -> append as a new line item!
+                merged.append(inc_resolved)
+                continue
+
             match_idx: int | None = None
             # 1. Try matching by product name / ma against an item (preferring incomplete ones first)
             if inc.san_pham or inc.ma:
@@ -620,7 +718,7 @@ class OrderManager:
                     explicit_ma=explicit_ma,
                 )
             else:
-                merged.append(self._resolve_item(inc, explicit_ma=inc.ma))
+                merged.append(inc_resolved)
         return merged
 
     def _select_target_item_index(
@@ -665,7 +763,10 @@ class OrderManager:
     ) -> list[OrderItem]:
         updated = [it.model_copy(deep=True) for it in existing_items]
         has_sl = any(e.nhan == "SL" for e in entities)
-        has_add_cue = "thêm" in raw_text.lower() or "them" in strip_accents(raw_text).lower()
+        has_add_cue = _has_additive_cue(raw_text)
+        has_edit_neg = bool(EDIT_NEGATION_RE.search(to_nfc(raw_text)))
+        if has_add_cue and not has_edit_neg and rep_items:
+            return self._merge_items_into_list(updated, rep_items, has_sl_entity=has_sl, additive_mode=True)
         negated_cues = _extract_negated_cues(raw_text, entities)
 
         if not rep_items:
@@ -772,7 +873,7 @@ class OrderManager:
                 and all(it.mau and it.size for it in inc_items)
             ):
                 existing_draft.items = self._merge_items_into_list(
-                    existing_draft.items, inc_items, has_sl_entity=has_sl_entity
+                    existing_draft.items, inc_items, has_sl_entity=has_sl_entity, additive_mode=True
                 )
                 if inc_sdt:
                     existing_draft.sdt = inc_sdt
@@ -802,7 +903,12 @@ class OrderManager:
                 auto_filled_contact = False
                 if has_pending:
                     pending = self.pending_sessions[user_id]
-                    merged_items = self._merge_items_into_list(pending.items, inc_items, has_sl_entity=has_sl_entity)
+                    merged_items = self._merge_items_into_list(
+                        pending.items,
+                        inc_items,
+                        has_sl_entity=has_sl_entity,
+                        additive_mode=_has_additive_cue(raw_text),
+                    )
                     merged_sdt = inc_sdt or pending.sdt
                     merged_dc = _merge_dia_chi(pending.dia_chi, inc_dia_chi)
                     merged_sources = list(dict.fromkeys([*pending.source_comment_ids, comment_id]))
@@ -813,11 +919,20 @@ class OrderManager:
                     )
                     merged_sources = [comment_id]
 
+                confirmed_before = (
+                    not has_pending
+                    and existing_draft is None
+                    and _has_additive_cue(raw_text)
+                    and self._find_latest_order_for_user(user_id, status="CONFIRMED") is not None
+                )
+
                 thieu = _compute_thieu(merged_items, merged_sdt, merged_dc)
                 if not thieu:
                     self.pending_sessions.pop(user_id, None)
                     detail_msg = (
-                        "Tạo đơn DRAFT tự động (tự điền SĐT/địa chỉ từ đơn trước của khách)"
+                        "Tạo đơn DRAFT mới cho hàng bổ sung vì đơn trước đã CONFIRMED"
+                        if confirmed_before
+                        else "Tạo đơn DRAFT tự động (tự điền SĐT/địa chỉ từ đơn trước của khách)"
                         if auto_filled_contact
                         else "Tạo đơn DRAFT tự động từ bình luận đủ thông tin"
                     )
@@ -834,7 +949,12 @@ class OrderManager:
                     order_action = "DRAFT_CREATED"
                     draft_order_id = order.order_id
                     suggested_question = None
-                    warn_parts = [w for w in [phone_warning, order_warn] if w]
+                    confirmed_note = (
+                        "Đơn trước của khách đã CONFIRMED nên hệ thống tạo đơn DRAFT mới cho phần hàng bổ sung."
+                        if confirmed_before
+                        else None
+                    )
+                    warn_parts = [w for w in [phone_warning, confirmed_note, order_warn] if w]
                     warning = " | ".join(warn_parts) if warn_parts else None
                 else:
                     question = _build_suggested_question(thieu, merged_items)

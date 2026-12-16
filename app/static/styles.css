@@ -232,8 +232,19 @@ body {
 .stream-controls {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
+}
+
+.dataset-select {
+  padding: 5.5px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  background: #fff;
+  cursor: pointer;
 }
 
 .progress-wrap {
